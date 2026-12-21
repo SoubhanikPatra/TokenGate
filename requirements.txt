@@ -1,0 +1,13 @@
+# Tier 2 — REST API & Gateway Engine
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+httpx==0.28.1
+pydantic>=2.7.0
+python-dotenv>=1.0.0
+
+# Tier 1 — Web Frontend (talks to Tier 2 over HTTP only)
+streamlit==1.41.1
+requests>=2.31.0
+
+# Automated Testing (tests/test_api.py)
+pytest>=8.0.0

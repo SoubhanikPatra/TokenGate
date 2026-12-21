@@ -1,0 +1,192 @@
+"""
+TokenGate Tier 3 — SQLite Database Layer (api/database.py).
+
+Responsibilities:
+    1. Resolve the database file path from the environment (with a safe default).
+    2. Auto-create the `data/` directory if it does not exist yet.
+    3. Open SQLite connections with WAL (Write-Ahead Logging) mode, foreign keys,
+       a busy timeout, and dict-like row access (`sqlite3.Row`).
+    4. Idempotently initialize the database schema (`CREATE TABLE IF NOT EXISTS ...`)
+       so the app starts cleanly whether the database is brand new or already exists.
+
+Why SQLite + WAL?
+    - Zero external database server to install or run for a hackathon demo.
+    - WAL mode lets multiple reads happen concurrently with a write, avoiding
+      most "database is locked" errors during bursty API traffic.
+    - In production at high scale, you would typically move the database to
+      PostgreSQL and the rate-limit counters to Redis.
+"""
+
+import os
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Generator
+
+# Resolve the project root directory (the parent folder of `api/`).
+# Using Path(__file__) guarantees the default DB path works regardless of
+# which working directory you run `uvicorn` or `pytest` from.
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "tokengate.db"
+
+
+def get_db_path() -> Path:
+    """
+    Return the active SQLite database path as a `Path` object.
+
+    Reads `TOKENGATE_DB_PATH` from the environment on every call (instead of
+    only at import time) so automated tests can safely redirect the database
+    to a temporary file without modifying production data.
+    """
+    env_path = os.getenv("TOKENGATE_DB_PATH", "").strip()
+    if not env_path:
+        return DEFAULT_DB_PATH
+
+    path = Path(env_path)
+    # If the user supplied a relative path (e.g. "data/tokengate.db"),
+    # anchor it to the project root for predictable behavior.
+    return path if path.is_absolute() else PROJECT_ROOT / path
+
+
+def get_connection() -> sqlite3.Connection:
+    """
+    Create and configure a new SQLite connection.
+
+    Note: The caller is responsible for committing/rolling back and closing
+    the connection. For most code, prefer the `db_session()` context manager
+    below so connections are always closed cleanly even if an error occurs.
+    """
+    db_path = get_db_path()
+
+    # Ensure the parent folder (e.g. `data/`) exists before SQLite tries to
+    # create or open the database file.
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # `check_same_thread=False` is required because FastAPI may handle requests
+    # across worker threads. We still use a fresh connection per operation.
+    conn = sqlite3.connect(str(db_path), timeout=5.0, check_same_thread=False)
+
+    # Return rows as sqlite3.Row objects so we can access columns by name
+    # (e.g. row["api_key"]) instead of fragile integer indexes (row[2]).
+    conn.row_factory = sqlite3.Row
+
+    # Enable Write-Ahead Logging (WAL) mode for better concurrency.
+    # Instead of overwriting the main DB file in-place, writes append to a
+    # separate `-wal` file so readers do not block writers and vice versa.
+    conn.execute("PRAGMA journal_mode=WAL;")
+
+    # SQLite disables foreign-key enforcement by default on every connection!
+    # Turning it ON guarantees `ON DELETE CASCADE` deletes a tenant's logs
+    # automatically when that tenant is removed.
+    conn.execute("PRAGMA foreign_keys=ON;")
+
+    # Wait up to 5 seconds if another writer briefly holds the lock instead of
+    # immediately raising `sqlite3.OperationalError: database is locked`.
+    conn.execute("PRAGMA busy_timeout=5000;")
+
+    return conn
+
+
+@contextmanager
+def db_session() -> Generator[sqlite3.Connection, None, None]:
+    """
+    Context manager that yields a configured SQLite connection, commits on
+    success, rolls back on exception, and always closes the connection.
+
+    Example:
+        with db_session() as conn:
+            conn.execute("DELETE FROM prompt_cache")
+    """
+    conn = get_connection()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    """
+    Idempotently create all TokenGate tables and supporting indexes.
+
+    Safe to call on every application startup: `CREATE TABLE IF NOT EXISTS`
+    and `CREATE INDEX IF NOT EXISTS` do nothing if the objects already exist.
+    """
+    with db_session() as conn:
+        # 1. Tenants table: stores each client app/team member using the gateway,
+        #    their unique API key, their per-minute quota, and a kill switch.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tenants (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                api_key TEXT UNIQUE NOT NULL,
+                rpm_limit INTEGER NOT NULL CHECK(rpm_limit > 0),
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+
+        # 2. Prompt cache table: maps SHA-256(f"{model}:{prompt}") to the saved
+        #    successful response text so identical prompts return instantly.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS prompt_cache (
+                prompt_hash TEXT PRIMARY KEY,
+                model TEXT NOT NULL,
+                prompt_text TEXT NOT NULL,
+                response_text TEXT NOT NULL,
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+
+        # 3. Request logs table: single source of truth for both observability
+        #    AND the 60-second sliding-window RPM rate limiter.
+        #    `created_at` is stored as a REAL Unix timestamp (seconds since epoch)
+        #    so `WHERE created_at >= now - 60` is simple, fast floating-point math.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS request_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                prompt_hash TEXT,
+                status_code INTEGER NOT NULL,
+                cache_hit INTEGER NOT NULL DEFAULT 0,
+                latency_ms REAL NOT NULL,
+                est_tokens INTEGER NOT NULL DEFAULT 0,
+                error_message TEXT,
+                upstream_mode TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
+            );
+            """
+        )
+
+        # Index to speed up the sliding-window query:
+        # SELECT COUNT(*) FROM request_logs WHERE tenant_id = ? AND created_at >= ?
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_request_logs_tenant_created
+            ON request_logs (tenant_id, created_at);
+            """
+        )
+
+
+def check_db_connection() -> bool:
+    """
+    Lightweight connectivity check used by the `GET /health` endpoint.
+
+    Returns True if SQLite responds to `SELECT 1`, False otherwise.
+    """
+    try:
+        with db_session() as conn:
+            conn.execute("SELECT 1;")
+        return True
+    except sqlite3.Error:
+        return False

@@ -1,0 +1,8 @@
+# TODO: Add patterns for files/directories to exclude from the Docker build context.
+#
+# Suggested exclusions:
+# - .git/ and .gitignore
+# - .venv/ / venv/ / __pycache__/ / *.pyc
+# - .env (never bake secrets into the image)
+# - *.db / *.db-wal / *.db-shm (local SQLite files)
+# - tests/ and ui/ (if building an API-only container)

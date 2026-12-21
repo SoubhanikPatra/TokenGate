@@ -1,0 +1,26 @@
+# Environment & Secrets (NEVER commit real API keys!)
+.env
+.env.local
+
+# Local SQLite database volume and WAL journal files
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
