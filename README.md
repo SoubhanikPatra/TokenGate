@@ -1,6 +1,6 @@
 # TokenGate
 
-B2B LLM Cost & Latency Proxy Gateway (1-week MVP) built with FastAPI, Pydantic v2, `httpx`, SQLite, and Streamlit.
+B2B LLM Cost & Latency Proxy Gateway (1-week MVP) built with FastAPI, Pydantic v2, `httpx`, SQLite, React, Vite, and Streamlit.
 
 ## Project Layout
 
@@ -15,6 +15,7 @@ B2B LLM Cost & Latency Proxy Gateway (1-week MVP) built with FastAPI, Pydantic v
 │   ├── rate_limiter.py  # [TODO] Per-tenant sliding-window/token-bucket limiter
 │   ├── cache.py         # [TODO] SHA-256 prompt hashing + SQLite cache orchestration
 │   └── upstream.py      # [TODO] Async httpx client for Gemini/Groq + backoff
+├── frontend/           # React dashboard (Vite)
 ├── ui/
 │   └── app_ui.py        # Streamlit dashboard (Send Prompt + Metrics)
 ├── tests/
@@ -26,6 +27,18 @@ B2B LLM Cost & Latency Proxy Gateway (1-week MVP) built with FastAPI, Pydantic v
 ├── .dockerignore        # [TODO] Build context exclusions
 └── README.md
 ```
+
+## Run the frontend
+
+With Node.js 22 and npm installed, run these commands from the repository root.
+
+```sh
+cd frontend
+npm ci
+npm run dev
+```
+
+Open [the dashboard](http://localhost:5173) or the URL Vite prints. **Demo workspace** works without a backend. Switch to **API workspace** in the sidebar to use a running gateway at `http://127.0.0.1:8000`.
 
 ## Setup (Python 3.12 / Ubuntu WSL2)
 
