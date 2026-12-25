@@ -124,7 +124,7 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT UNIQUE NOT NULL,
                 api_key TEXT UNIQUE NOT NULL,
-                rpm_limit INTEGER NOT NULL CHECK(rpm_limit > 0),
+                daily_limit INTEGER NOT NULL CHECK(daily_limit > 0),
                 is_active INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL
             );
@@ -147,7 +147,7 @@ def init_db() -> None:
         )
 
         # 3. Request logs table: single source of truth for both observability
-        #    AND the 60-second sliding-window RPM rate limiter.
+        #    AND the 86400-second (24-hour) sliding-window daily rate limiter.
         #    `created_at` is stored as a REAL Unix timestamp (seconds since epoch)
         #    so `WHERE created_at >= now - 60` is simple, fast floating-point math.
         conn.execute(

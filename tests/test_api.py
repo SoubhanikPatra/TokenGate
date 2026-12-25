@@ -14,6 +14,7 @@ Run with:
     pytest -v
 """
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -51,11 +52,11 @@ def client(isolated_db_path):
         yield test_client
 
 
-def _create_tenant(client: TestClient, name: str, rpm_limit: int = 5, is_active: bool = True):
+def _create_tenant(client: TestClient, name: str, daily_limit: int = 5, is_active: bool = True):
     """Helper to register a tenant and return its full JSON response (incl. `api_key`)."""
     resp = client.post(
         "/api/tenants",
-        json={"name": name, "rpm_limit": rpm_limit, "is_active": is_active},
+        json={"name": name, "daily_limit": daily_limit, "is_active": is_active},
     )
     assert resp.status_code == 201, f"Failed to create tenant {name}: {resp.text}"
     return resp.json()
@@ -67,12 +68,12 @@ def _create_tenant(client: TestClient, name: str, rpm_limit: int = 5, is_active:
 
 def test_tc01_create_tenant_valid(client: TestClient):
     """TC-01 (Positive): POST /api/tenants with valid data returns 201 + `tg_` key."""
-    resp = client.post("/api/tenants", json={"name": "team-alpha", "rpm_limit": 10})
+    resp = client.post("/api/tenants", json={"name": "team-alpha", "daily_limit": 10})
     assert resp.status_code == 201
 
     data = resp.json()
     assert data["name"] == "team-alpha"
-    assert data["rpm_limit"] == 10
+    assert data["daily_limit"] == 10
     assert data["is_active"] is True
     assert data["api_key"].startswith("tg_")
     assert len(data["api_key"]) > 10
@@ -80,24 +81,24 @@ def test_tc01_create_tenant_valid(client: TestClient):
 
 
 def test_tc02_create_tenant_duplicate_or_invalid_rpm(client: TestClient):
-    """TC-02 (Negative): Duplicate name -> 400; rpm_limit <= 0 -> 422."""
-    _create_tenant(client, name="dup-team", rpm_limit=5)
+    """TC-02 (Negative): Duplicate name -> 400; daily_limit <= 0 -> 422."""
+    _create_tenant(client, name="dup-team", daily_limit=5)
 
     # Duplicate tenant name must be rejected with 400 Bad Request
-    dup_resp = client.post("/api/tenants", json={"name": "dup-team", "rpm_limit": 5})
+    dup_resp = client.post("/api/tenants", json={"name": "dup-team", "daily_limit": 5})
     assert dup_resp.status_code == 400
 
-    # Zero or negative RPM limit must be rejected by Pydantic validation (422)
-    zero_resp = client.post("/api/tenants", json={"name": "zero-rpm", "rpm_limit": 0})
+    # Zero or negative daily limit must be rejected by Pydantic validation (422)
+    zero_resp = client.post("/api/tenants", json={"name": "zero-limit", "daily_limit": 0})
     assert zero_resp.status_code == 422
 
-    neg_resp = client.post("/api/tenants", json={"name": "neg-rpm", "rpm_limit": -3})
+    neg_resp = client.post("/api/tenants", json={"name": "neg-limit", "daily_limit": -3})
     assert neg_resp.status_code == 422
 
 
 def test_tc03_list_tenants_returns_masked_keys(client: TestClient):
     """TC-03 (Positive): GET /api/tenants returns 200 OK with masked API keys."""
-    created = _create_tenant(client, name="team-beta", rpm_limit=7)
+    created = _create_tenant(client, name="team-beta", daily_limit=7)
     full_key = created["api_key"]
 
     resp = client.get("/api/tenants")
@@ -112,28 +113,28 @@ def test_tc03_list_tenants_returns_masked_keys(client: TestClient):
     assert tenant["masked_api_key"] != full_key
     assert tenant["masked_api_key"].startswith("tg_")
     assert "..." in tenant["masked_api_key"]
-    assert tenant["rpm_used_60s"] == 0
+    assert tenant["daily_used_86400s"] == 0
     assert tenant["total_requests"] == 0
 
 
 def test_tc04_update_tenant_rpm_limit(client: TestClient):
-    """TC-04 (Positive): PATCH /api/tenants/{id} updates rpm_limit and returns 200."""
-    created = _create_tenant(client, name="team-gamma", rpm_limit=5)
+    """TC-04 (Positive): PATCH /api/tenants/{id} updates daily_limit and returns 200."""
+    created = _create_tenant(client, name="team-gamma", daily_limit=5)
     tenant_id = created["id"]
 
-    patch_resp = client.patch(f"/api/tenants/{tenant_id}", json={"rpm_limit": 25})
+    patch_resp = client.patch(f"/api/tenants/{tenant_id}", json={"daily_limit": 25})
     assert patch_resp.status_code == 200
-    assert patch_resp.json()["rpm_limit"] == 25
+    assert patch_resp.json()["daily_limit"] == 25
 
     # Confirm the change persisted in the database
     get_resp = client.get(f"/api/tenants/{tenant_id}")
     assert get_resp.status_code == 200
-    assert get_resp.json()["rpm_limit"] == 25
+    assert get_resp.json()["daily_limit"] == 25
 
 
 def test_tc05_delete_tenant_removes_from_db(client: TestClient):
     """TC-05 (Positive): DELETE /api/tenants/{id} removes tenant and cascades logs."""
-    created = _create_tenant(client, name="team-temp", rpm_limit=5)
+    created = _create_tenant(client, name="team-temp", daily_limit=5)
     tenant_id = created["id"]
 
     # Generate one request log so we also verify ON DELETE CASCADE
@@ -179,7 +180,7 @@ def test_tc06_generate_missing_or_invalid_api_key(client: TestClient):
 
 def test_tc07_generate_deactivated_tenant_forbidden(client: TestClient):
     """TC-07 (Negative): Deactivated tenant (is_active=False) -> 403 Forbidden."""
-    created = _create_tenant(client, name="team-paused", rpm_limit=5, is_active=True)
+    created = _create_tenant(client, name="team-paused", daily_limit=5, is_active=True)
 
     # Flip the kill switch OFF via PATCH
     patch_resp = client.patch(f"/api/tenants/{created['id']}", json={"is_active": False})
@@ -200,7 +201,7 @@ def test_tc07_generate_deactivated_tenant_forbidden(client: TestClient):
 
 def test_tc08_identical_prompt_hits_cache(client: TestClient):
     """TC-08 (Positive): 1st call -> X-Cache: MISS; 2nd identical -> X-Cache: HIT + hit_count=1."""
-    tenant = _create_tenant(client, name="team-cache", rpm_limit=10)
+    tenant = _create_tenant(client, name="team-cache", daily_limit=10)
     payload = {
         "prompt": "What is a SHA-256 hash?",
         "model": "gemini-2.5-flash",
@@ -236,8 +237,8 @@ def test_tc09_rate_limit_isolates_noisy_neighbor(client: TestClient):
     TC-09 (Negative): Tenant A exceeding rpm_limit receives 429 + Retry-After,
     while Tenant B remains unaffected and receives 200 OK.
     """
-    tenant_a = _create_tenant(client, name="noisy-a", rpm_limit=2)
-    tenant_b = _create_tenant(client, name="quiet-b", rpm_limit=2)
+    tenant_a = _create_tenant(client, name="noisy-a", daily_limit=2)
+    tenant_b = _create_tenant(client, name="quiet-b", daily_limit=2)
 
     headers_a = {"X-API-Key": tenant_a["api_key"]}
     headers_b = {"X-API-Key": tenant_b["api_key"]}
@@ -284,7 +285,7 @@ def test_tc10_upstream_errors_logged_and_not_cached(
     TC-10 (Negative): Simulated upstream errors return clean JSON, are logged
     in `request_logs`, and are NEVER saved into `prompt_cache`.
     """
-    tenant = _create_tenant(client, name=f"team-{error_mode}", rpm_limit=10)
+    tenant = _create_tenant(client, name=f"team-{error_mode}", daily_limit=10)
 
     resp = client.post(
         "/v1/generate",
@@ -323,7 +324,7 @@ def test_tc11_schema_auto_init_and_persistence(isolated_db_path):
         assert health.status_code == 200
         assert health.json() == {"status": "ok", "database": "connected"}
 
-        created = _create_tenant(client1, name="persistent-team", rpm_limit=12)
+        created = _create_tenant(client1, name="persistent-team", daily_limit=12)
         gen = client1.post(
             "/v1/generate",
             headers={"X-API-Key": created["api_key"]},
@@ -343,8 +344,163 @@ def test_tc11_schema_auto_init_and_persistence(isolated_db_path):
         tenants = client2.get("/api/tenants").json()
         assert len(tenants) == 1
         assert tenants[0]["name"] == "persistent-team"
-        assert tenants[0]["rpm_limit"] == 12
+        assert tenants[0]["daily_limit"] == 12
         assert tenants[0]["total_requests"] == 1
 
         cache_entries = client2.get("/api/cache").json()
         assert len(cache_entries) == 1
+
+
+# ==============================================================================
+# TC-12: Cross-Tenant Cache Isolation
+# ==============================================================================
+
+def test_tc12_cache_isolated_per_tenant(client: TestClient):
+    """
+    TC-12 (Security): Tenant A and Tenant B sending the exact same prompt must
+    NOT share a cache entry; Tenant B receives X-Cache: MISS and a distinct hash.
+    """
+    tenant_a = _create_tenant(client, name="cache-tenant-a", daily_limit=10)
+    tenant_b = _create_tenant(client, name="cache-tenant-b", daily_limit=10)
+    payload = {
+        "prompt": "Secret tenant prompt",
+        "model": "gemini-2.5-flash",
+        "bypass_cache": False,
+        "upstream_mode": "mock_normal",
+    }
+
+    resp_a = client.post("/v1/generate", headers={"X-API-Key": tenant_a["api_key"]}, json=payload)
+    assert resp_a.status_code == 200
+    assert resp_a.headers["X-Cache"] == "MISS"
+
+    resp_b = client.post("/v1/generate", headers={"X-API-Key": tenant_b["api_key"]}, json=payload)
+    assert resp_b.status_code == 200
+    assert resp_b.headers["X-Cache"] == "MISS"
+    assert resp_b.json()["cache_hit"] is False
+    assert resp_b.json()["prompt_hash"] != resp_a.json()["prompt_hash"]
+
+
+# ==============================================================================
+# TC-13 & TC-14: Generic POST /v1/proxy Tests (Mocked httpx)
+# ==============================================================================
+
+def test_tc13_proxy_enforces_auth_and_rate_limit(client: TestClient, monkeypatch):
+    """
+    TC-13 (Security/Rate Limit): /v1/proxy enforces 401/403 auth and 429 rate limiting.
+    """
+    # Missing and invalid keys must be rejected with 401
+    missing = client.post("/v1/proxy", json={"method": "GET", "url": "https://example.com/data"})
+    assert missing.status_code == 401
+
+    invalid = client.post(
+        "/v1/proxy",
+        headers={"X-API-Key": "tg_invalid_proxy_key"},
+        json={"method": "GET", "url": "https://example.com/data"},
+    )
+    assert invalid.status_code == 401
+
+    # Deactivated tenant must be rejected with 403
+    paused = _create_tenant(client, name="proxy-paused", daily_limit=5, is_active=False)
+    forbidden = client.post(
+        "/v1/proxy",
+        headers={"X-API-Key": paused["api_key"]},
+        json={"method": "GET", "url": "https://example.com/data"},
+    )
+    assert forbidden.status_code == 403
+
+    # Mock upstream httpx.AsyncClient.request so no network call is made
+    async def mock_request(self, method, url, **kwargs):
+        return httpx.Response(status_code=200, text='{"ok": true}')
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", mock_request)
+
+    tenant = _create_tenant(client, name="proxy-limited", daily_limit=1)
+    headers = {"X-API-Key": tenant["api_key"]}
+
+    ok = client.post("/v1/proxy", headers=headers, json={"method": "GET", "url": "https://example.com/data"})
+    assert ok.status_code == 200
+    assert ok.json()["status_code"] == 200
+    assert ok.json()["response_body"] == '{"ok": true}'
+
+    throttled = client.post("/v1/proxy", headers=headers, json={"method": "GET", "url": "https://example.com/data"})
+    assert throttled.status_code == 429
+    assert "Retry-After" in throttled.headers
+
+
+def test_tc14_proxy_caches_only_200_get_responses(client: TestClient, monkeypatch):
+    """
+    TC-14 (Caching Safety): /v1/proxy only caches HTTP 200 GET responses with
+    non-empty text when use_cache=True; POST 200 and GET 500 are not cached.
+    """
+    call_count = {"get_ok": 0, "post_ok": 0, "get_500": 0}
+
+    async def mock_request(self, method, url, **kwargs):
+        if url.endswith("/ok") and method == "GET":
+            call_count["get_ok"] += 1
+            return httpx.Response(status_code=200, text="cached-get-body")
+        if url.endswith("/submit") and method == "POST":
+            call_count["post_ok"] += 1
+            return httpx.Response(status_code=200, text="post-body")
+        if url.endswith("/fail") and method == "GET":
+            call_count["get_500"] += 1
+            return httpx.Response(status_code=500, text="server-error")
+        return httpx.Response(status_code=404, text="not-found")
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", mock_request)
+    monkeypatch.setattr("api.gateway.asyncio.sleep", no_sleep)
+
+    tenant = _create_tenant(client, name="proxy-cache-team", daily_limit=20)
+    headers = {"X-API-Key": tenant["api_key"]}
+
+    # 1. GET 200 with use_cache=True -> MISS then HIT, upstream called only once
+    g1 = client.post(
+        "/v1/proxy",
+        headers=headers,
+        json={"method": "GET", "url": "https://example.com/ok", "use_cache": True},
+    )
+    assert g1.status_code == 200
+    assert g1.headers["X-Cache"] == "MISS"
+    assert g1.json()["cache_hit"] is False
+
+    g2 = client.post(
+        "/v1/proxy",
+        headers=headers,
+        json={"method": "GET", "url": "https://example.com/ok", "use_cache": True},
+    )
+    assert g2.status_code == 200
+    assert g2.headers["X-Cache"] == "HIT"
+    assert g2.json()["cache_hit"] is True
+    assert g2.json()["response_body"] == "cached-get-body"
+    assert call_count["get_ok"] == 1
+
+    # 2. POST 200 with use_cache=True -> never cached (BYPASS), upstream called twice
+    for _ in range(2):
+        p = client.post(
+            "/v1/proxy",
+            headers=headers,
+            json={"method": "POST", "url": "https://example.com/submit", "body": {"a": 1}, "use_cache": True},
+        )
+        assert p.status_code == 200
+        assert p.headers["X-Cache"] == "BYPASS"
+        assert p.json()["cache_hit"] is False
+    assert call_count["post_ok"] == 2
+
+    # 3. GET 500 with use_cache=True -> never cached, upstream retried each call
+    f1 = client.post(
+        "/v1/proxy",
+        headers=headers,
+        json={"method": "GET", "url": "https://example.com/fail", "use_cache": True},
+    )
+    assert f1.status_code == 200
+    assert f1.json()["status_code"] == 500
+    assert f1.json()["retries_used"] == 2
+    assert f1.headers["X-Cache"] == "MISS"
+    assert call_count["get_500"] == 3
+
+    # Only the single GET 200 entry should exist in prompt_cache
+    cache_entries = client.get("/api/cache").json()
+    assert len(cache_entries) == 1
+    assert cache_entries[0]["model"] == "proxy:GET"

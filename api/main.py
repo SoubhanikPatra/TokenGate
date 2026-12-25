@@ -15,6 +15,7 @@ Responsibilities:
       and a container health check (`/health`).
 """
 
+import json
 import sqlite3
 import time
 from contextlib import asynccontextmanager
@@ -33,7 +34,9 @@ from api.gateway import (
     call_upstream_with_retry,
     check_rate_limit,
     compute_prompt_hash,
+    compute_proxy_hash,
     estimate_tokens,
+    forward_proxy_with_retry,
     generate_api_key,
     get_cached_response,
     log_request,
@@ -47,6 +50,8 @@ from api.schemas import (
     GenerateResponse,
     HealthResponse,
     MetricsResponse,
+    ProxyRequest,
+    ProxyResponse,
     RequestLogEntry,
     TenantCreate,
     TenantCreateResponse,
@@ -97,13 +102,13 @@ app.add_middleware(
 # ==============================================================================
 
 def _build_tenant_stats(tenant_row: sqlite3.Row, conn: sqlite3.Connection) -> TenantStatsResponse:
-    """Compute live 60-second RPM usage and aggregate counters for one tenant."""
+    """Compute live 24 hour daily usage and aggregate counters for one tenant."""
     window_start = time.time() - RATE_LIMIT_WINDOW_SECONDS
 
     stats = conn.execute(
         """
         SELECT
-            COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS rpm_used_60s,
+            COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS daily_used_86400s,
             COUNT(*) AS total_requests,
             COALESCE(SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END), 0) AS cache_hits,
             COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) AS error_count
@@ -117,10 +122,10 @@ def _build_tenant_stats(tenant_row: sqlite3.Row, conn: sqlite3.Connection) -> Te
         id=tenant_row["id"],
         name=tenant_row["name"],
         masked_api_key=mask_api_key(tenant_row["api_key"]),
-        rpm_limit=tenant_row["rpm_limit"],
+        daily_limit=tenant_row["daily_limit"],
         is_active=bool(tenant_row["is_active"]),
         created_at=tenant_row["created_at"],
-        rpm_used_60s=int(stats["rpm_used_60s"]) if stats else 0,
+        daily_used_86400s=int(stats["daily_used_86400s"]) if stats else 0,
         total_requests=int(stats["total_requests"]) if stats else 0,
         cache_hits=int(stats["cache_hits"]) if stats else 0,
         error_count=int(stats["error_count"]) if stats else 0,
@@ -169,13 +174,13 @@ def create_tenant(payload: TenantCreate) -> TenantCreateResponse:
         with db_session() as conn:
             cursor = conn.execute(
                 """
-                INSERT INTO tenants (name, api_key, rpm_limit, is_active, created_at)
+                INSERT INTO tenants (name, api_key, daily_limit, is_active, created_at)
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 (
                     payload.name,
                     api_key,
-                    payload.rpm_limit,
+                    payload.daily_limit,
                     1 if payload.is_active else 0,
                     created_at,
                 ),
@@ -191,7 +196,7 @@ def create_tenant(payload: TenantCreate) -> TenantCreateResponse:
         id=int(tenant_id),
         name=payload.name,
         api_key=api_key,
-        rpm_limit=payload.rpm_limit,
+        daily_limit=payload.daily_limit,
         is_active=payload.is_active,
         created_at=created_at,
     )
@@ -199,7 +204,7 @@ def create_tenant(payload: TenantCreate) -> TenantCreateResponse:
 
 @app.get("/api/tenants", response_model=List[TenantStatsResponse], tags=["Tenants"])
 def list_tenants() -> List[TenantStatsResponse]:
-    """List all tenants with masked API keys, live 60s RPM usage, and stats."""
+    """List all tenants with masked API keys, live 86400s daily usage, and stats."""
     with db_session() as conn:
         rows = conn.execute("SELECT * FROM tenants ORDER BY id ASC").fetchall()
         return [_build_tenant_stats(row, conn) for row in rows]
@@ -232,12 +237,12 @@ def get_tenant(tenant_id: int) -> TenantStatsResponse:
 )
 def update_tenant(tenant_id: int, payload: TenantUpdate) -> TenantStatsResponse:
     """
-    Partially update a tenant's `rpm_limit` and/or `is_active` (kill switch).
+    Partially update a tenant's `daily_limit` and/or `is_active` (kill switch).
     """
-    if payload.rpm_limit is None and payload.is_active is None:
+    if payload.daily_limit is None and payload.is_active is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Provide at least one field to update: 'rpm_limit' or 'is_active'.",
+            detail="Provide at least one field to update: 'daily_limit' or 'is_active'.",
         )
 
     with db_session() as conn:
@@ -251,7 +256,7 @@ def update_tenant(tenant_id: int, payload: TenantUpdate) -> TenantStatsResponse:
                 detail=f"Tenant id={tenant_id} not found.",
             )
 
-        new_rpm = payload.rpm_limit if payload.rpm_limit is not None else existing["rpm_limit"]
+        new_daily = payload.daily_limit if payload.daily_limit is not None else existing["daily_limit"]
         new_active = (
             (1 if payload.is_active else 0)
             if payload.is_active is not None
@@ -259,8 +264,8 @@ def update_tenant(tenant_id: int, payload: TenantUpdate) -> TenantStatsResponse:
         )
 
         conn.execute(
-            "UPDATE tenants SET rpm_limit = ?, is_active = ? WHERE id = ?",
-            (new_rpm, new_active, tenant_id),
+            "UPDATE tenants SET daily_limit = ?, is_active = ? WHERE id = ?",
+            (new_daily, new_active, tenant_id),
         )
         updated = conn.execute(
             "SELECT * FROM tenants WHERE id = ?",
@@ -299,7 +304,7 @@ async def generate(
     """
     Main LLM Gateway endpoint. Execution order strictly follows the spec:
       1. Auth Check (401 missing/invalid key, 403 inactive tenant)
-      2. Rate Limit Check — 60s Sliding Window Log (429 + Retry-After)
+      2. Rate Limit Check — 86400s Sliding Window Log (429 + Retry-After)
       3. Exact-Prompt Cache Check — SHA-256 (200 + X-Cache: HIT)
       4. Upstream Call with bounded retries & exponential backoff
       5. Cache Safety Rule — cache ONLY HTTP 200 with non-empty text
@@ -322,16 +327,16 @@ async def generate(
         )
 
     tenant_id = int(tenant["id"])
-    rpm_limit = int(tenant["rpm_limit"])
-    prompt_hash = compute_prompt_hash(payload.model, payload.prompt)
+    daily_limit = int(tenant["daily_limit"])
+    prompt_hash = compute_prompt_hash(tenant_id, payload.model, payload.prompt)
 
     # --- Step 2: Per-Tenant Rate Limit Check (Sliding Window Log) ---
-    allowed, current_count, retry_after = check_rate_limit(tenant_id, rpm_limit)
+    allowed, current_count, retry_after = check_rate_limit(tenant_id, daily_limit)
     if not allowed:
         latency_ms = (time.perf_counter() - start_time) * 1000.0
         err_msg = (
-            f"Rate limit exceeded ({current_count}/{rpm_limit} requests in the "
-            f"last 60s). Retry after {retry_after}s."
+            f"Rate limit exceeded ({current_count}/{daily_limit} requests in the "
+            f"last 86400s). Retry after {retry_after}s."
         )
         log_request(
             tenant_id=tenant_id,
@@ -349,8 +354,8 @@ async def generate(
             content={
                 "detail": err_msg,
                 "tenant": tenant["name"],
-                "rpm_limit": rpm_limit,
-                "rpm_used_60s": current_count,
+                "daily_limit": daily_limit,
+                "daily_used_86400s": current_count,
                 "retry_after_seconds": retry_after,
             },
         )
@@ -444,6 +449,146 @@ async def generate(
         latency_ms=round(latency_ms, 2),
         est_tokens=tokens,
         upstream_mode=payload.upstream_mode,
+        retries_used=retries_used,
+    )
+
+
+# ==============================================================================
+# B2. Generic HTTP Proxy Endpoint (POST /v1/proxy)
+# ==============================================================================
+
+@app.post("/v1/proxy", response_model=ProxyResponse, tags=["Gateway"])
+async def proxy_request(
+    payload: ProxyRequest,
+    response: Response,
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+):
+    """
+    Generic HTTP proxy endpoint reusing tenant auth, rate limiting, caching,
+    and observability logging. Only reads/writes cache when `use_cache=True`,
+    `method == "GET"`, and the upstream returns HTTP 200 with non-empty text.
+    """
+    start_time = time.perf_counter()
+
+    # --- Step 1: Authentication & Kill Switch ---
+    tenant = authenticate_tenant(x_api_key)
+    if tenant is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid X-API-Key header.",
+        )
+
+    if not tenant["is_active"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Tenant '{tenant['name']}' is deactivated.",
+        )
+
+    tenant_id = int(tenant["id"])
+    daily_limit = int(tenant["daily_limit"])
+    body_str = (
+        ""
+        if payload.body is None
+        else (
+            json.dumps(payload.body, sort_keys=True)
+            if isinstance(payload.body, (dict, list))
+            else str(payload.body)
+        )
+    )
+    proxy_hash = compute_proxy_hash(tenant_id, payload.method, payload.url, body_str)
+    cacheable_request = payload.use_cache and payload.method == "GET"
+
+    # --- Step 2: Per-Tenant Rate Limit Check ---
+    allowed, current_count, retry_after = check_rate_limit(tenant_id, daily_limit)
+    if not allowed:
+        latency_ms = (time.perf_counter() - start_time) * 1000.0
+        err_msg = (
+            f"Rate limit exceeded ({current_count}/{daily_limit} requests in the "
+            f"last 86400s). Retry after {retry_after}s."
+        )
+        log_request(
+            tenant_id=tenant_id,
+            prompt_hash=proxy_hash,
+            status_code=429,
+            cache_hit=False,
+            latency_ms=latency_ms,
+            est_tokens=0,
+            error_message=err_msg,
+            upstream_mode="proxy",
+        )
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            headers={"Retry-After": str(retry_after), "X-Cache": "BYPASS"},
+            content={
+                "detail": err_msg,
+                "tenant": tenant["name"],
+                "daily_limit": daily_limit,
+                "daily_used_86400s": current_count,
+                "retry_after_seconds": retry_after,
+            },
+        )
+
+    # --- Step 3: Cache Check (GET + use_cache=True only) ---
+    if cacheable_request:
+        cached = get_cached_response(proxy_hash)
+        if cached is not None:
+            latency_ms = (time.perf_counter() - start_time) * 1000.0
+            tokens = estimate_tokens(cached["response_text"])
+            log_request(
+                tenant_id=tenant_id,
+                prompt_hash=proxy_hash,
+                status_code=200,
+                cache_hit=True,
+                latency_ms=latency_ms,
+                est_tokens=tokens,
+                error_message=None,
+                upstream_mode="proxy",
+            )
+            response.headers["X-Cache"] = "HIT"
+            return ProxyResponse(
+                status_code=200,
+                response_body=cached["response_text"],
+                cache_hit=True,
+                latency_ms=round(latency_ms, 2),
+                retries_used=0,
+            )
+
+    # --- Step 4: Forward Request with Retries ---
+    status_code, response_body, retries_used, err_msg = await forward_proxy_with_retry(
+        method=payload.method,
+        url=payload.url,
+        headers=payload.headers,
+        body=payload.body,
+    )
+
+    # --- Step 5: Cache Write (only 200 GET with non-empty text and use_cache=True) ---
+    if cacheable_request and status_code == 200 and response_body and response_body.strip():
+        save_cached_response(
+            prompt_hash=proxy_hash,
+            model=f"proxy:{payload.method}",
+            prompt_text=payload.url,
+            response_text=response_body,
+        )
+
+    # --- Step 6: Observability Logging & Return Response ---
+    latency_ms = (time.perf_counter() - start_time) * 1000.0
+    tokens = estimate_tokens(response_body) if status_code == 200 else 0
+    log_request(
+        tenant_id=tenant_id,
+        prompt_hash=proxy_hash,
+        status_code=status_code,
+        cache_hit=False,
+        latency_ms=latency_ms,
+        est_tokens=tokens,
+        error_message=err_msg,
+        upstream_mode="proxy",
+    )
+    response.headers["X-Cache"] = "MISS" if cacheable_request else "BYPASS"
+    return ProxyResponse(
+        status_code=status_code,
+        response_body=response_body,
+        cache_hit=False,
+        latency_ms=round(latency_ms, 2),
         retries_used=retries_used,
     )
 

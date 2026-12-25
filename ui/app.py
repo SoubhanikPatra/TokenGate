@@ -21,12 +21,18 @@ import pandas as pd
 import requests
 import streamlit as st
 
+from dotenv import load_dotenv
+
+load_dotenv()  # Reads .env into os.environ (does not override existing Docker/system env vars)
+CLIENT_TIMEOUT_SECONDS = float(os.getenv("UPSTREAM_TIMEOUT_SECONDS", "60.0")) + 15.0
+
 # ==============================================================================
 # Configuration & Session State
 # ==============================================================================
 
 # Read the FastAPI base URL from the environment so the exact same code works
 # in both Mode A (localhost) and Mode B (Docker service name `backend`).
+
 API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000").rstrip("/")
 HTTP_TIMEOUT_SECONDS = 12
 
@@ -103,7 +109,7 @@ def api_request(
 
 
 def fetch_tenants() -> Optional[List[Dict[str, Any]]]:
-    """Fetch all tenants with masked keys and live 60s RPM stats."""
+    """Fetch all tenants with masked keys and live 86400.0s daily stats."""
     resp, err = api_request("GET", "/api/tenants")
     if err:
         st.error(err)
@@ -131,7 +137,7 @@ def check_backend_health() -> Tuple[bool, str]:
 
 st.title("TokenGate — LLM API Gateway & Observability")
 st.caption(
-    "Three-tier gateway protecting shared LLM API keys with per-tenant RPM limits, "
+    "Three-tier gateway protecting shared LLM API keys with per-tenant daily limits, "
     "SHA-256 prompt caching, bounded retries, and live observability."
 )
 
@@ -173,8 +179,8 @@ tab_tenants, tab_playground, tab_observability = st.tabs(
 with tab_tenants:
     st.header("Tenant Management")
     st.write(
-        "Each tenant gets a unique `tg_...` API key and an isolated 60-second "
-        "Requests Per Minute (RPM) quota. Full API keys are shown **only once** "
+        "Each tenant gets a unique `tg_...` API key and an isolated 86400-second "
+        "Requests Per Day (daily) quota. Full API keys are shown **only once** "
         "on creation and masked everywhere else."
     )
 
@@ -197,7 +203,7 @@ with tab_tenants:
             with col1:
                 new_name = st.text_input("Tenant Name", placeholder="e.g. team-alpha")
             with col2:
-                new_rpm = st.number_input("RPM Limit (per 60s)", min_value=1, max_value=10000, value=5, step=1)
+                new_daily = st.number_input("daily Limit (per 86400s)", min_value=1, max_value=10000, value=5, step=1)
             with col3:
                 st.write("")
                 st.write("")
@@ -213,7 +219,7 @@ with tab_tenants:
                         "/api/tenants",
                         json_body={
                             "name": new_name.strip(),
-                            "rpm_limit": int(new_rpm),
+                            "daily_limit": int(new_daily),
                             "is_active": new_active,
                         },
                     )
@@ -239,7 +245,7 @@ with tab_tenants:
         if not tenants:
             st.info("No tenants registered yet. Create one above to get started.")
         else:
-            # Build a clean summary DataFrame with masked keys and live RPM usage.
+            # Build a clean summary DataFrame with masked keys and live daily usage.
             rows = []
             for t in tenants:
                 rows.append(
@@ -247,7 +253,7 @@ with tab_tenants:
                         "ID": t["id"],
                         "Name": t["name"],
                         "Masked API Key": t["masked_api_key"],
-                        "RPM Usage (60s)": f"{t['rpm_used_60s']} / {t['rpm_limit']}",
+                        "daily Usage (86400s)": f"{t['daily_used_86400s']} / {t['daily_limit']}",
                         "Status": "Active" if t["is_active"] else "Paused",
                         "Total Requests": t["total_requests"],
                         "Cache Hits": t["cache_hits"],
@@ -264,13 +270,13 @@ with tab_tenants:
 
             m_col1, m_col2, m_col3, m_col4 = st.columns([2, 1, 1, 1])
             with m_col1:
-                updated_rpm = st.number_input(
-                    "New RPM Limit",
+                updated_daily = st.number_input(
+                    "New daily Limit",
                     min_value=1,
                     max_value=10000,
-                    value=int(selected_tenant["rpm_limit"]),
+                    value=int(selected_tenant["daily_limit"]),
                     step=1,
-                    key=f"rpm_input_{selected_tenant['id']}",
+                    key=f"daily_input_{selected_tenant['id']}",
                 )
             with m_col2:
                 updated_active = st.checkbox(
@@ -286,7 +292,7 @@ with tab_tenants:
                         "PATCH",
                         f"/api/tenants/{selected_tenant['id']}",
                         json_body={
-                            "rpm_limit": int(updated_rpm),
+                            "daily_limit": int(updated_daily),
                             "is_active": updated_active,
                         },
                     )
@@ -372,7 +378,7 @@ with tab_playground:
                         "bypass_cache": bypass_cache,
                         "upstream_mode": upstream_mode,
                     },
-                    timeout=20,
+                    timeout=CLIENT_TIMEOUT_SECONDS,
                 )
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -412,8 +418,8 @@ with tab_playground:
     # --- One-Click Noisy Neighbor Load Test ---
     st.header("One-Click Noisy Neighbor Load Test")
     st.write(
-        "Automatically provisions two isolated demo tenants (Tenant A with **RPM=2**, "
-        "Tenant B with **RPM=5**), fires a burst of **5 requests** as Tenant A "
+        "Automatically provisions two isolated demo tenants (Tenant A with **daily=2**, "
+        "Tenant B with **daily=5**), fires a burst of **5 requests** as Tenant A "
         "(triggering `429 Too Many Requests`), then fires **1 request** as Tenant B "
         "to prove Tenant B stays `200 OK`."
     )
@@ -426,8 +432,8 @@ with tab_playground:
         name_b = f"quiet-b-{run_tag}"
 
         with st.spinner("Provisioning Tenant A & Tenant B and running burst..."):
-            ra, err_a = api_request("POST", "/api/tenants", json_body={"name": name_a, "rpm_limit": 2})
-            rb, err_b = api_request("POST", "/api/tenants", json_body={"name": name_b, "rpm_limit": 5})
+            ra, err_a = api_request("POST", "/api/tenants", json_body={"name": name_a, "daily_limit": 2})
+            rb, err_b = api_request("POST", "/api/tenants", json_body={"name": name_b, "daily_limit": 5})
 
             if err_a or err_b:
                 st.error(err_a or err_b)
@@ -468,7 +474,7 @@ with tab_playground:
                             outcome = f"HTTP {r.status_code}: {_extract_error_message(r)}"
                         results.append(
                             {
-                                "Tenant": f"{name_a} (RPM=2)",
+                                "Tenant": f"{name_a} (daily=2)",
                                 "Request #": i,
                                 "Status": r.status_code,
                                 "X-Cache": r.headers.get("X-Cache", "—"),
@@ -480,7 +486,7 @@ with tab_playground:
                     else:
                         results.append(
                             {
-                                "Tenant": f"{name_a} (RPM=2)",
+                                "Tenant": f"{name_a} (daily=2)",
                                 "Request #": i,
                                 "Status": "ERR",
                                 "X-Cache": "—",
@@ -514,7 +520,7 @@ with tab_playground:
                         outcome_b = f"HTTP {r_b.status_code}: {_extract_error_message(r_b)}"
                     results.append(
                         {
-                            "Tenant": f"{name_b} (RPM=5)",
+                            "Tenant": f"{name_b} (daily=5)",
                             "Request #": 1,
                             "Status": r_b.status_code,
                             "X-Cache": r_b.headers.get("X-Cache", "—"),
@@ -526,7 +532,7 @@ with tab_playground:
                 else:
                     results.append(
                         {
-                            "Tenant": f"{name_b} (RPM=5)",
+                            "Tenant": f"{name_b} (daily=5)",
                             "Request #": 1,
                             "Status": "ERR",
                             "X-Cache": "—",

@@ -4,7 +4,7 @@ TokenGate Gateway Engine (api/gateway.py).
 Core building blocks called by FastAPI routes in `api/main.py`:
     1. API key generation (`tg_<random>`) and masking (`tg_a1b2...9x`).
     2. Tenant authentication & kill-switch enforcement (401 / 403).
-    3. Per-tenant 60-second Sliding Window Log RPM rate limiter (429 + Retry-After).
+    3. Per-tenant 86400-second Sliding Window Log daily rate limiter (429 + Retry-After).
     4. Exact-prompt SHA-256 caching (instant cache hits + strict non-caching of errors).
     5. Resilient upstream caller (Google Gemini REST API or built-in mock simulator)
        with bounded retries and exponential backoff (0.5s, 1.0s).
@@ -24,12 +24,17 @@ import httpx
 
 from api.database import db_session
 
+from dotenv import load_dotenv
+
+load_dotenv()  # Reads .env into os.environ (does not override existing Docker/system env vars)
+
 # ==============================================================================
 # Gateway Constants
 # ==============================================================================
 
-# Rolling time window for per-tenant RPM enforcement (60 seconds).
-RATE_LIMIT_WINDOW_SECONDS = 60.0
+# Rolling time window for per-tenant daily enforcement (86400 seconds / 24 hours).
+RATE_LIMIT_WINDOW_SECONDS = 86400.0
+UPSTREAM_TIMEOUT_SECONDS = float(os.getenv("UPSTREAM_TIMEOUT_SECONDS", "60.0"))
 
 # Retry policy for transient upstream errors (429, 500, 502, 503, 504, timeouts).
 # With MAX_RETRIES = 2, a failing request makes at most 3 total attempts:
@@ -42,7 +47,7 @@ BACKOFF_SECONDS = (0.5, 1.0)
 
 # Strict network timeout for live Google Gemini calls so a slow upstream
 # never hangs a worker thread indefinitely.
-UPSTREAM_TIMEOUT_SECONDS = 6.0
+UPSTREAM_TIMEOUT_SECONDS = 60.0
 
 # Google Gemini REST endpoint template.
 GEMINI_API_URL_TEMPLATE = (
@@ -77,14 +82,25 @@ def mask_api_key(api_key: str) -> str:
     return f"{api_key[:7]}...{api_key[-2:]}"
 
 
-def compute_prompt_hash(model: str, prompt: str) -> str:
+def compute_prompt_hash(tenant_id: int, model: str, prompt: str) -> str:
     """
-    Compute the deterministic SHA-256 cache key for a `(model, prompt)` pair.
+    Compute the deterministic SHA-256 cache key for a `(tenant_id, model, prompt)` tuple.
 
-    Including `model` in the hash guarantees that the same prompt sent to two
-    different models never collides in the cache.
+    Including `tenant_id` scopes cache entries per tenant and prevents
+    cross-tenant cache leakage. Including `model` guarantees that the same
+    prompt sent to two different models never collides in the cache.
     """
-    cache_input = f"{model}:{prompt}".encode("utf-8")
+    cache_input = f"{tenant_id}:{model}:{prompt}".encode("utf-8")
+    return hashlib.sha256(cache_input).hexdigest()
+
+
+def compute_proxy_hash(tenant_id: int, method: str, url: str, body_str: str) -> str:
+    """
+    Compute the deterministic SHA-256 cache key for a proxied HTTP request.
+
+    Scoping by `tenant_id` prevents cross-tenant cache leakage for /v1/proxy.
+    """
+    cache_input = f"{tenant_id}:{method}:{url}:{body_str}".encode("utf-8")
     return hashlib.sha256(cache_input).hexdigest()
 
 
@@ -125,7 +141,7 @@ def log_request(
 
     This table serves two purposes at once:
       1. Powers the Observability dashboard metrics and recent request table.
-      2. Acts as the timestamped log queried by the 60s Sliding Window rate limiter.
+      2. Acts as the timestamped log queried by the 86400s Sliding Window rate limiter.
     """
     ts = created_at if created_at is not None else time.time()
     with db_session() as conn:
@@ -180,15 +196,15 @@ def authenticate_tenant(api_key: Optional[str]) -> Optional[Dict[str, Any]]:
     return dict(row) if row else None
 
 
-def check_rate_limit(tenant_id: int, rpm_limit: int) -> Tuple[bool, int, int]:
+def check_rate_limit(tenant_id: int, daily_limit: int) -> Tuple[bool, int, int]:
     """
-    Enforce a per-tenant Requests Per Minute (RPM) limit.
+    Enforce a per-tenant Requests Per Day (daily) limit.
 
     ARCHITECTURE NOTE:
     We are using a **Sliding Window Log** backed by SQLite for hackathon
     simplicity, zero extra infrastructure, and persistence across restarts.
     Every request writes a Unix timestamp to `request_logs`, and we count how
-    many rows fall inside the trailing 60-second window.
+    many rows fall inside the trailing 86400-second (24-hour) window.
 
     At production scale, a **Token Bucket algorithm (typically backed by Redis
     or in-memory atomic counters)** is better because it uses O(1) memory per
@@ -198,7 +214,7 @@ def check_rate_limit(tenant_id: int, rpm_limit: int) -> Tuple[bool, int, int]:
     Returns:
         (allowed, current_count, retry_after_seconds)
         - allowed: True if the request may proceed, False if it must return 429.
-        - current_count: Number of requests already logged in the last 60 seconds.
+        - current_count: Number of requests already logged in the last 86400 seconds.
         - retry_after_seconds: Whole seconds until the oldest in-window request expires.
     """
     now = time.time()
@@ -217,14 +233,14 @@ def check_rate_limit(tenant_id: int, rpm_limit: int) -> Tuple[bool, int, int]:
     current_count = int(row["cnt"]) if row and row["cnt"] is not None else 0
     oldest_ts = row["oldest_ts"] if row else None
 
-    if current_count >= rpm_limit:
+    if current_count >= daily_limit:
         # Calculate how many seconds remain until the oldest request falls out
-        # of the 60-second window so well-behaved clients know when to retry.
+        # of the 86400-second window so well-behaved clients know when to retry.
         if oldest_ts is not None:
             wait_seconds = RATE_LIMIT_WINDOW_SECONDS - (now - float(oldest_ts))
             retry_after = max(1, math.ceil(wait_seconds))
         else:
-            retry_after = 60
+            retry_after = 86400
         return False, current_count, retry_after
 
     return True, current_count, 0
@@ -455,3 +471,63 @@ async def call_upstream_with_retry(
         message=last_error,
         retries_used=MAX_RETRIES,
     )
+
+
+async def forward_proxy_with_retry(
+    method: str,
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    body: Optional[Any] = None,
+) -> Tuple[int, str, int, Optional[str]]:
+    """
+    Forward a generic HTTP request with bounded retries and exponential backoff.
+
+    Uses the gateway's shared retry policy:
+        - Timeout: UPSTREAM_TIMEOUT_SECONDS
+        - Retryable status codes: RETRYABLE_STATUS_CODES (plus timeouts/network errors)
+        - Max retries: MAX_RETRIES with delays from BACKOFF_SECONDS
+
+    Returns:
+        (status_code, response_body, retries_used, error_message)
+    """
+    last_status = 502
+    last_body = ""
+    last_error: Optional[str] = "Unknown upstream proxy error."
+
+    request_kwargs: Dict[str, Any] = {}
+    if headers:
+        request_kwargs["headers"] = headers
+    if body is not None:
+        if isinstance(body, (dict, list)):
+            request_kwargs["json"] = body
+        else:
+            request_kwargs["content"] = str(body)
+
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            async with httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT_SECONDS) as client:
+                upstream_resp = await client.request(method, url, **request_kwargs)
+            last_status = upstream_resp.status_code
+            last_body = upstream_resp.text
+            last_error = (
+                None
+                if last_status < 400
+                else f"Upstream proxy returned HTTP {last_status}."
+            )
+        except httpx.TimeoutException:
+            last_status = 504
+            last_body = ""
+            last_error = f"Upstream proxy request timed out after {UPSTREAM_TIMEOUT_SECONDS}s."
+        except httpx.RequestError as exc:
+            last_status = 502
+            last_body = ""
+            last_error = f"Network error calling upstream proxy target: {exc}"
+
+        should_retry = attempt < MAX_RETRIES and last_status in RETRYABLE_STATUS_CODES
+        if should_retry:
+            await asyncio.sleep(BACKOFF_SECONDS[attempt])
+            continue
+
+        return last_status, last_body, attempt, last_error
+
+    return last_status, last_body, MAX_RETRIES, last_error
