@@ -45,10 +45,6 @@ RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 MAX_RETRIES = 2
 BACKOFF_SECONDS = (0.5, 1.0)
 
-# Strict network timeout for live Google Gemini calls so a slow upstream
-# never hangs a worker thread indefinitely.
-UPSTREAM_TIMEOUT_SECONDS = 60.0
-
 # Google Gemini REST endpoint template.
 GEMINI_API_URL_TEMPLATE = (
     "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
