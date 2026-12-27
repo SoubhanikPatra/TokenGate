@@ -425,6 +425,7 @@ async def generate(
         model=payload.model,
         prompt_text=payload.prompt,
         response_text=response_text,
+        tenant_id=tenant_id,
     )
 
     # --- Step 6: Observability Logging & Return Response ---
@@ -495,7 +496,13 @@ async def proxy_request(
             else str(payload.body)
         )
     )
-    proxy_hash = compute_proxy_hash(tenant_id, payload.method, payload.url, body_str)
+    proxy_hash = compute_proxy_hash(
+        tenant_id,
+        payload.method,
+        payload.url,
+        body_str,
+        headers=payload.headers,
+    )
     cacheable_request = payload.use_cache and payload.method == "GET"
 
     # --- Step 2: Per-Tenant Rate Limit Check ---
@@ -568,6 +575,7 @@ async def proxy_request(
             model=f"proxy:{payload.method}",
             prompt_text=payload.url,
             response_text=response_body,
+            tenant_id=tenant_id,
         )
 
     # --- Step 6: Observability Logging & Return Response ---

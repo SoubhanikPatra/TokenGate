@@ -53,7 +53,7 @@ Strict three-tier separation: **the frontend never accesses SQLite directly**—
 │   └── app.py               # Prototype Streamlit dashboard (optional)
 ├── tests/
 │   ├── test_api.py          # Automated pytest suite (isolated temp SQLite DB)
-│   └── TEST_CASES.md        # Test case documentation (TC-01 through TC-15)
+│   └── TEST_CASES.md        # Test case documentation (TC-01 through TC-21)
 ├── data/                    # Auto-created SQLite volume (gitignored)
 ├── .env.example             # Safe env template (no secrets committed)
 ├── .gitignore
@@ -225,7 +225,7 @@ Automated test suite implemented in `tests/test_api.py` using `pytest` and FastA
 python -m pytest -v
 ```
 
-**Verified Result:** **`15 passed in 4.76s`** (Python 3.14.4, pytest 9.2.0)
+**Verified Result:** **`21 passed in 5.67s`** (20 functions, 21 runs; Python 3.14.4, pytest 9.2.0)
 
 | Group | ID | Test Case | Type | Status |
 | :--- | :--- | :--- | :--- | :--- |
@@ -243,7 +243,13 @@ python -m pytest -v
 | **Cache Isolation** | **TC-12** | `test_tc12_cache_isolated_per_tenant` — Tenant B gets `MISS` on Tenant A's cached prompt | Security | PASSED |
 | **Generic Proxy** | **TC-13** | `test_tc13_proxy_enforces_auth_and_rate_limit` — `/v1/proxy` enforces `401` and `429` + `Retry-After` | Negative | PASSED |
 | **Generic Proxy** | **TC-14** | `test_tc14_proxy_caches_only_200_get_responses` — caches `GET 200` only; skips `POST 200` & `GET 500` | Safety | PASSED |
-| **Persistence** | **TC-15** | `test_tc11_schema_auto_init_and_persistence` — auto-inits tables and persists across reconnects | Positive | PASSED |
+| **Generic Proxy** | **TC-15** | `test_tc15_proxy_cache_differentiates_by_headers` — different `Authorization` headers produce separate cache entries (`MISS`/`MISS`/`HIT`) | Security | PASSED |
+| **Lifecycle** | **TC-16** | `test_tc16_deleted_tenant_key_returns_401_and_removes_cache` — deleted key returns `401`; cascades `prompt_cache` cleanup | Security | PASSED |
+| **Lifecycle** | **TC-17** | `test_tc17_deactivate_and_reactivate_tenant` — `PATCH is_active`: `false` → `403`, then `true` → `200` | Positive | PASSED |
+| **Quota Policy** | **TC-18** | `test_tc18_cache_hits_count_toward_daily_limit` — cache hits count toward `daily_limit` (`MISS` → `HIT` → `429`) | Policy | PASSED |
+| **Quota Policy** | **TC-19** | `test_tc19_upstream_500_counts_toward_daily_limit` — upstream `500`s count toward `daily_limit` (`500` → `429`) | Policy | PASSED |
+| **Observability** | **TC-20** | `test_tc20_metrics_limit_clamped` — `/api/metrics` clamps `?limit=0` → `1` and `?limit=9999` → `500` | Bounds | PASSED |
+| **Persistence** | **TC-21** | `test_tc11_schema_auto_init_and_persistence` — auto-inits tables and persists across reconnects | Positive | PASSED |
 
 *(Add screenshots to `docs/` and link them here before final submission: `pytest -v` output, `docker ps` healthy status, and a `200 OK` vs `429` noisy-neighbor test.)*
 
@@ -251,5 +257,5 @@ python -m pytest -v
 
 | Team Member | Role | Key Contributions |
 | :--- | :--- | :--- |
-| **Soubhanik Patra** | Architect, Backend & DevOps | Designed the 3-tier TokenGate architecture; built FastAPI REST API (`api/`), SQLite WAL schema, per-tenant SHA-256 cache, 24h sliding-window rate limiter, `/v1/generate` & `/v1/proxy`, retry/mock engine; wrote `tests/test_api.py` (15/15 passing) and `tests/TEST_CASES.md`; containerized backend (`Dockerfile.backend`, `docker-compose.yml`, `.dockerignore`); built prototype Streamlit dashboard (`ui/`). |
+| **Soubhanik Patra** | Architect, Backend & DevOps | Designed the 3-tier TokenGate architecture; built FastAPI REST API (`api/`), SQLite WAL schema, per-tenant SHA-256 cache, 24h sliding-window rate limiter, `/v1/generate` & `/v1/proxy`, retry/mock engine; wrote `tests/test_api.py` (21/21 passing) and `tests/TEST_CASES.md`; containerized backend (`Dockerfile.backend`, `docker-compose.yml`, `.dockerignore`); built prototype Streamlit dashboard (`ui/`). |
 | **[Teammate's Name]** | Frontend Engineer | Built the React + Vite web frontend (`frontend/`) and integrated it with the FastAPI REST API. |

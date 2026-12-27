@@ -504,3 +504,218 @@ def test_tc14_proxy_caches_only_200_get_responses(client: TestClient, monkeypatc
     cache_entries = client.get("/api/cache").json()
     assert len(cache_entries) == 1
     assert cache_entries[0]["model"] == "proxy:GET"
+
+
+# ==============================================================================
+# TC-15 to TC-20: Header Cache Key, Auth Lifecycle, Quota Rules & Metrics Bounds
+# ==============================================================================
+
+def test_tc15_proxy_cache_differentiates_by_headers(client: TestClient, monkeypatch):
+    """
+    TC-15 (Security/Caching): Same tenant and URL with different Authorization
+    headers must produce separate cache entries (MISS, MISS, then HIT).
+    """
+    call_count = 0
+
+    async def mock_request(self, method, url, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        auth = (kwargs.get("headers") or {}).get("Authorization", "")
+        return httpx.Response(status_code=200, text=f"resp-for:{auth}")
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", mock_request)
+
+    tenant = _create_tenant(client, name="proxy-header-cache", daily_limit=10)
+    gw_headers = {"X-API-Key": tenant["api_key"]}
+
+    r1 = client.post(
+        "/v1/proxy",
+        headers=gw_headers,
+        json={
+            "method": "GET",
+            "url": "https://example.com/profile",
+            "headers": {"Authorization": "Bearer token-a"},
+            "use_cache": True,
+        },
+    )
+    assert r1.status_code == 200
+    assert r1.headers["X-Cache"] == "MISS"
+    assert r1.json()["response_body"] == "resp-for:Bearer token-a"
+
+    # Different Authorization header must NOT reuse token-a's cached response
+    r2 = client.post(
+        "/v1/proxy",
+        headers=gw_headers,
+        json={
+            "method": "GET",
+            "url": "https://example.com/profile",
+            "headers": {"Authorization": "Bearer token-b"},
+            "use_cache": True,
+        },
+    )
+    assert r2.status_code == 200
+    assert r2.headers["X-Cache"] == "MISS"
+    assert r2.json()["response_body"] == "resp-for:Bearer token-b"
+    assert call_count == 2
+
+    # Repeating token-a (with lowercase header name) hits token-a's cache entry
+    r3 = client.post(
+        "/v1/proxy",
+        headers=gw_headers,
+        json={
+            "method": "GET",
+            "url": "https://example.com/profile",
+            "headers": {"authorization": "Bearer token-a"},
+            "use_cache": True,
+        },
+    )
+    assert r3.status_code == 200
+    assert r3.headers["X-Cache"] == "HIT"
+    assert r3.json()["response_body"] == "resp-for:Bearer token-a"
+    assert call_count == 2
+
+
+def test_tc16_deleted_tenant_key_returns_401_and_removes_cache(client: TestClient):
+    """
+    TC-16 (Security/Lifecycle): Deleting a tenant invalidates its API key (401)
+    and cascades deletion of its `prompt_cache` rows without affecting other tenants.
+    """
+    tenant_a = _create_tenant(client, name="del-cache-a", daily_limit=10)
+    tenant_b = _create_tenant(client, name="keep-cache-b", daily_limit=10)
+
+    gen_a = client.post(
+        "/v1/generate",
+        headers={"X-API-Key": tenant_a["api_key"]},
+        json={"prompt": "tenant a cached", "upstream_mode": "mock_normal"},
+    )
+    gen_b = client.post(
+        "/v1/generate",
+        headers={"X-API-Key": tenant_b["api_key"]},
+        json={"prompt": "tenant b cached", "upstream_mode": "mock_normal"},
+    )
+    assert gen_a.status_code == 200 and gen_b.status_code == 200
+    assert len(client.get("/api/cache").json()) == 2
+
+    del_resp = client.delete(f"/api/tenants/{tenant_a['id']}")
+    assert del_resp.status_code == 200
+
+    # Deleted tenant's API key must return 401
+    after_del = client.post(
+        "/v1/generate",
+        headers={"X-API-Key": tenant_a["api_key"]},
+        json={"prompt": "after delete", "upstream_mode": "mock_normal"},
+    )
+    assert after_del.status_code == 401
+
+    # Only tenant B's cache entry should remain
+    remaining_cache = client.get("/api/cache").json()
+    assert len(remaining_cache) == 1
+    assert remaining_cache[0]["prompt_hash"] == gen_b.json()["prompt_hash"]
+
+
+def test_tc17_deactivate_and_reactivate_tenant(client: TestClient):
+    """
+    TC-17 (Kill Switch Lifecycle): PATCH is_active=False -> 403;
+    PATCH is_active=True -> 200.
+    """
+    tenant = _create_tenant(client, name="toggle-tenant", daily_limit=10, is_active=True)
+    headers = {"X-API-Key": tenant["api_key"]}
+
+    off_resp = client.patch(f"/api/tenants/{tenant['id']}", json={"is_active": False})
+    assert off_resp.status_code == 200
+    assert off_resp.json()["is_active"] is False
+
+    blocked = client.post(
+        "/v1/generate",
+        headers=headers,
+        json={"prompt": "while off", "upstream_mode": "mock_normal"},
+    )
+    assert blocked.status_code == 403
+
+    on_resp = client.patch(f"/api/tenants/{tenant['id']}", json={"is_active": True})
+    assert on_resp.status_code == 200
+    assert on_resp.json()["is_active"] is True
+
+    allowed = client.post(
+        "/v1/generate",
+        headers=headers,
+        json={"prompt": "while on", "upstream_mode": "mock_normal"},
+    )
+    assert allowed.status_code == 200
+
+
+def test_tc18_cache_hits_count_toward_daily_limit(client: TestClient):
+    """
+    TC-18 (Quota Policy): Cache hits are logged in `request_logs` and currently
+    count toward the tenant's `daily_limit`.
+    """
+    tenant = _create_tenant(client, name="cache-quota-team", daily_limit=2)
+    headers = {"X-API-Key": tenant["api_key"]}
+    payload = {"prompt": "repeat me", "upstream_mode": "mock_normal"}
+
+    first = client.post("/v1/generate", headers=headers, json=payload)
+    assert first.status_code == 200 and first.headers["X-Cache"] == "MISS"
+
+    second = client.post("/v1/generate", headers=headers, json=payload)
+    assert second.status_code == 200 and second.headers["X-Cache"] == "HIT"
+
+    third = client.post("/v1/generate", headers=headers, json=payload)
+    assert third.status_code == 429
+    assert "Retry-After" in third.headers
+
+
+def test_tc19_upstream_500_counts_toward_daily_limit(client: TestClient, monkeypatch):
+    """
+    TC-19 (Quota Policy): Failed upstream 500 calls are logged in `request_logs`
+    and currently count toward the tenant's `daily_limit`.
+    """
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr("api.gateway.asyncio.sleep", no_sleep)
+
+    tenant = _create_tenant(client, name="err-quota-team", daily_limit=1)
+    headers = {"X-API-Key": tenant["api_key"]}
+
+    err_resp = client.post(
+        "/v1/generate",
+        headers=headers,
+        json={"prompt": "fail once", "upstream_mode": "mock_500"},
+    )
+    assert err_resp.status_code == 500
+
+    next_resp = client.post(
+        "/v1/generate",
+        headers=headers,
+        json={"prompt": "should be limited", "upstream_mode": "mock_normal"},
+    )
+    assert next_resp.status_code == 429
+    assert "Retry-After" in next_resp.headers
+
+
+def test_tc20_metrics_limit_clamped(client: TestClient):
+    """
+    TC-20 (Bounds): GET /api/metrics clamps `limit=0` to 1 and `limit=9999` to 500.
+    """
+    tenant = _create_tenant(client, name="metrics-clamp-team", daily_limit=1000)
+
+    # Seed 505 log rows directly so we can verify both lower (1) and upper (500) clamps
+    with db_session() as conn:
+        conn.executemany(
+            """
+            INSERT INTO request_logs (
+                tenant_id, prompt_hash, status_code, cache_hit,
+                latency_ms, est_tokens, error_message, upstream_mode, created_at
+            )
+            VALUES (?, NULL, 200, 0, 1.0, 10, NULL, 'mock_normal', ?)
+            """,
+            [(tenant["id"], float(1700000000 + i)) for i in range(505)],
+        )
+
+    low_resp = client.get("/api/metrics?limit=0")
+    assert low_resp.status_code == 200
+    assert len(low_resp.json()["recent_logs"]) == 1
+
+    high_resp = client.get("/api/metrics?limit=9999")
+    assert high_resp.status_code == 200
+    assert len(high_resp.json()["recent_logs"]) == 500

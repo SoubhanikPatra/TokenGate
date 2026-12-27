@@ -13,6 +13,7 @@ Core building blocks called by FastAPI routes in `api/main.py`:
 
 import asyncio
 import hashlib
+import json
 import math
 import os
 import secrets
@@ -90,13 +91,28 @@ def compute_prompt_hash(tenant_id: int, model: str, prompt: str) -> str:
     return hashlib.sha256(cache_input).hexdigest()
 
 
-def compute_proxy_hash(tenant_id: int, method: str, url: str, body_str: str) -> str:
+def compute_proxy_hash(
+    tenant_id: int,
+    method: str,
+    url: str,
+    body_str: str,
+    headers: Optional[Dict[str, str]] = None,
+) -> str:
     """
     Compute the deterministic SHA-256 cache key for a proxied HTTP request.
 
     Scoping by `tenant_id` prevents cross-tenant cache leakage for /v1/proxy.
+    Including normalized headers (lowercased, trimmed keys/values, sorted)
+    ensures requests with different Authorization or other headers never share
+    a cached response.
     """
-    cache_input = f"{tenant_id}:{method}:{url}:{body_str}".encode("utf-8")
+    normalized_headers = (
+        {k.strip().lower(): v.strip() for k, v in headers.items()}
+        if headers
+        else {}
+    )
+    headers_str = json.dumps(normalized_headers, sort_keys=True)
+    cache_input = f"{tenant_id}:{method}:{url}:{headers_str}:{body_str}".encode("utf-8")
     return hashlib.sha256(cache_input).hexdigest()
 
 
@@ -275,6 +291,7 @@ def save_cached_response(
     model: str,
     prompt_text: str,
     response_text: str,
+    tenant_id: Optional[int] = None,
 ) -> None:
     """
     Store a successful upstream response in `prompt_cache`.
@@ -289,14 +306,15 @@ def save_cached_response(
     with db_session() as conn:
         conn.execute(
             """
-            INSERT INTO prompt_cache (prompt_hash, model, prompt_text, response_text, hit_count, created_at)
-            VALUES (?, ?, ?, ?, 0, ?)
+            INSERT INTO prompt_cache (prompt_hash, tenant_id, model, prompt_text, response_text, hit_count, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, ?)
             ON CONFLICT(prompt_hash) DO UPDATE SET
+                tenant_id = excluded.tenant_id,
                 response_text = excluded.response_text,
                 model = excluded.model,
                 created_at = excluded.created_at
             """,
-            (prompt_hash, model, prompt_text, response_text, utc_now_iso()),
+            (prompt_hash, tenant_id, model, prompt_text, response_text, utc_now_iso()),
         )
 
 

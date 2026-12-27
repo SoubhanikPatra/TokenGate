@@ -131,20 +131,36 @@ def init_db() -> None:
             """
         )
 
-        # 2. Prompt cache table: maps SHA-256(f"{model}:{prompt}") to the saved
+        # 2. Prompt cache table: maps SHA-256(f"{tenant_id}:{model}:{prompt}") to the saved
         #    successful response text so identical prompts return instantly.
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS prompt_cache (
                 prompt_hash TEXT PRIMARY KEY,
+                tenant_id INTEGER,
                 model TEXT NOT NULL,
                 prompt_text TEXT NOT NULL,
                 response_text TEXT NOT NULL,
                 hit_count INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
             );
             """
         )
+
+        # Lightweight migration for existing databases created before `tenant_id`
+        # was added to `prompt_cache`.
+        cache_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(prompt_cache);").fetchall()
+        }
+        if "tenant_id" not in cache_columns:
+            conn.execute(
+                """
+                ALTER TABLE prompt_cache
+                ADD COLUMN tenant_id INTEGER REFERENCES tenants(id) ON DELETE CASCADE;
+                """
+            )
 
         # 3. Request logs table: single source of truth for both observability
         #    AND the 86400-second (24-hour) sliding-window daily rate limiter.
