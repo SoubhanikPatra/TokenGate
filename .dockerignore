@@ -6,3 +6,13 @@
 # - .env (never bake secrets into the image)
 # - *.db / *.db-wal / *.db-shm (local SQLite files)
 # - tests/ and ui/ (if building an API-only container)
+
+.venv/
+__pycache__/
+*.pyc
+.env
+data/
+.git/
+.pytest_cache/
+tests/
+ui/

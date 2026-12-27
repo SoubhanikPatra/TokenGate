@@ -117,7 +117,7 @@ def init_db() -> None:
     """
     with db_session() as conn:
         # 1. Tenants table: stores each client app/team member using the gateway,
-        #    their unique API key, their per-minute quota, and a kill switch.
+        #    their unique API key, their per-day quota, and a kill switch.
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS tenants (
@@ -149,7 +149,7 @@ def init_db() -> None:
         # 3. Request logs table: single source of truth for both observability
         #    AND the 86400-second (24-hour) sliding-window daily rate limiter.
         #    `created_at` is stored as a REAL Unix timestamp (seconds since epoch)
-        #    so `WHERE created_at >= now - 60` is simple, fast floating-point math.
+        #    so `WHERE created_at >= now - 86400` is simple, fast floating-point math.
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS request_logs (
