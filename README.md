@@ -1,92 +1,255 @@
-# TokenGate
+# TokenGate — Multi-Tenant API Gateway & Observability Dashboard
 
-B2B LLM Cost & Latency Proxy Gateway (1-week MVP) built with FastAPI, Pydantic v2, `httpx`, SQLite, and Streamlit.
+**RedDust Engineering Hackathon #1** | Three-Tier Full-Stack Application
+
+When multiple applications, scripts, or team members share a single rate-limited upstream API key (e.g., Google Gemini or any REST API), TokenGate prevents noisy-neighbor quota exhaustion, eliminates redundant latency/token waste via per-tenant SHA-256 caching, handles transient upstream failures (`429`/`5xx`/timeouts) safely without caching errors, and logs per-tenant observability metrics.
+
+## Architecture
+
+Strict three-tier separation: **the frontend never accesses SQLite directly**—all data flows through the FastAPI REST API.
+
+```text
++-----------------------------------+
+|  Tier 1: Web Frontend             |
+|  React + Vite (frontend/)         |
+|  (or Streamlit ui/ on port 8501)  |
++-----------------+-----------------+
+                  | HTTP / JSON (REST API)
+                  v
++-----------------------------------+     +-------------------------+
+|  Tier 2: REST API & Gateway       |     |  Upstream APIs          |
+|  FastAPI + Uvicorn (Port 8000)    | --> |  Google Gemini API      |
+|  - Tenant CRUD (/api/tenants)     |     |  Generic HTTP (/v1/proxy|
+|  - LLM Proxy (/v1/generate)       |     |  or Mock Simulator      |
+|  - Cache & Metrics (/api/cache,   |     +-------------------------+
+|    /api/metrics, /health)         |
++-----------------+-----------------+
+                  | SQL (WAL mode)
+                  v
++-----------------------------------+
+|  Tier 3: Local Database           |
+|  SQLite (data/tokengate.db)       |
+|  - tenants                        |
+|  - prompt_cache                   |
+|  - request_logs                   |
++-----------------------------------+
+```
+
+* **Interactive OpenAPI / Swagger UI:** `http://localhost:8000/docs`
+* **ReDoc:** `http://localhost:8000/redoc`
 
 ## Project Layout
 
 ```text
 .
-├── app/
+├── api/
 │   ├── __init__.py
-│   ├── main.py          # FastAPI app & routes (/health, /v1/chat, /v1/metrics)
-│   ├── config.py        # pydantic-settings env configuration
-│   ├── schemas.py       # Pydantic v2 request/response models
-│   ├── db.py            # SQLite schema init + async-safe CRUD helpers
-│   ├── rate_limiter.py  # [TODO] Per-tenant sliding-window/token-bucket limiter
-│   ├── cache.py         # [TODO] SHA-256 prompt hashing + SQLite cache orchestration
-│   └── upstream.py      # [TODO] Async httpx client for Gemini/Groq + backoff
+│   ├── main.py              # FastAPI app, routes, CORS, lifespan init_db()
+│   ├── database.py          # SQLite connection, WAL mode, schema auto-init
+│   ├── schemas.py           # Pydantic v2 request/response models
+│   └── gateway.py           # Auth, 24h sliding-window limiter, per-tenant SHA-256 cache, retry/mock engine
+├── frontend/                # React + Vite web frontend
 ├── ui/
-│   └── app_ui.py        # Streamlit dashboard (Send Prompt + Metrics)
+│   └── app.py               # Prototype Streamlit dashboard (optional)
 ├── tests/
-│   └── test_load.py     # Asyncio burst/cache verification script
-├── .env.example
+│   ├── test_api.py          # Automated pytest suite (isolated temp SQLite DB)
+│   └── TEST_CASES.md        # Test case documentation (TC-01 through TC-15)
+├── data/                    # Auto-created SQLite volume (gitignored)
+├── .env.example             # Safe env template (no secrets committed)
 ├── .gitignore
+├── .dockerignore
 ├── requirements.txt
-├── Dockerfile           # [TODO] Container build checklist
-├── .dockerignore        # [TODO] Build context exclusions
+├── Dockerfile.backend       # python:3.12-slim, port 8000
+├── docker-compose.yml       # Orchestrated containers + bridge network + ./data volume
 └── README.md
 ```
 
-## Setup (Python 3.12 / Ubuntu WSL2)
+## Prerequisites & Environment Setup
+
+1. **Clone the repository**
+
+   ```bash
+   git clone <your-repo-url>
+   cd TokenGate
+   ```
+
+2. **Create your local `.env` from the template** (never commit `.env`):
+
+   ```bash
+   cp .env.example .env
+   ```
+
+   * Set `GEMINI_API_KEY` in `.env` if testing live Gemini calls (`upstream_mode: "live_gemini"`).
+   * Leave it blank to use the built-in mock modes (`mock_normal`, `mock_429`, `mock_500`).
+
+## Mode A: Direct Local Execution (No Docker)
+
+Run the backend, database, and frontend directly on your local machine (WSL 2 / Linux / Windows).
+
+### 1. Start the Backend (FastAPI + SQLite)
+
+In **Terminal 1** (from the project root):
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-cp .env.example .env
-# Add GEMINI_API_KEY and/or GROQ_API_KEY to .env
+uvicorn api.main:app --reload --port 8000
 ```
 
-## Run Locally
+* SQLite is auto-initialized at `./data/tokengate.db` with WAL mode enabled.
+* Health check: `curl -s http://localhost:8000/health` → `{"status":"ok","database":"connected"}`
 
-Start the FastAPI proxy:
+### 2. Start the Frontend
+
+In **Terminal 2**:
+
+* **React + Vite Frontend (primary):**
+
+  ```bash
+  cd frontend
+  npm install
+  npm run dev
+  ```
+
+  *(Ensure `frontend/vite.config.js` proxies `/api`, `/v1`, and `/health` to `http://localhost:8000` so the browser can read `X-Cache` and `Retry-After` headers.)*
+
+* **Prototype Streamlit Dashboard (optional):**
+
+  ```bash
+  source .venv/bin/activate
+  streamlit run ui/app.py --server.port 8501
+  ```
+
+## Mode B: Dockerized Execution
+
+Run TokenGate in containers orchestrated by Docker Compose on a shared bridge network (`tokengate-net`), with `./data:/app/data` bind-mounted so SQLite persists across restarts.
+
+> **Note:** Stop any local Mode A servers first so port `8000` (and frontend port) are free.
+
+### 1. Build and Start Containers
 
 ```bash
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+docker compose up --build -d
 ```
 
-Start the Streamlit UI (in a second terminal):
+### 2. Verify & Inspect
 
 ```bash
-streamlit run ui/app_ui.py
+docker ps                                      # Confirm container(s) are Up and (healthy)
+docker compose logs -f backend                 # Inspect live backend logs
+docker network inspect tokengate_tokengate-net # Verify isolated bridge network
 ```
 
-## Seeded Test Tenants
+### 3. Verify Persistence Across Restarts
 
-On startup, `app/db.py` seeds two tenants into `tokengate.db` (both with `rpm_limit = 5`):
-- `tenant-a` -> `X-Tenant-Key: tenant-a-key`
-- `tenant-b` -> `X-Tenant-Key: tenant-b-key`
+1. Create a tenant via `POST /api/tenants` on `http://localhost:8000/docs`.
+2. Restart the stack:
+
+   ```bash
+   docker compose restart
+   ```
+
+3. Call `GET /api/tenants` — the tenant persists via the `./data:/app/data` volume mount.
+
+### 4. Stop Containers
+
+```bash
+docker compose down
+```
 
 ## API Examples
 
-Health check:
+**Health check:**
 
 ```bash
 curl -s http://localhost:8000/health
 ```
 
-Send a chat prompt (requires `rate_limiter.py`, `cache.py`, and `upstream.py` to be implemented):
+**1. Create a tenant (returns full `api_key` once):**
 
 ```bash
-curl -s -X POST http://localhost:8000/v1/chat \
+curl -s -X POST http://localhost:8000/api/tenants \
   -H "Content-Type: application/json" \
-  -H "X-Tenant-Key: tenant-a-key" \
   -d '{
-    "model": "gemini-2.5-flash",
-    "prompt": "Summarize what an LLM proxy gateway does in one sentence."
+    "name": "team-alpha",
+    "daily_limit": 5,
+    "is_active": true
   }'
 ```
 
-Fetch metrics:
+**2. Send a prompt via `/v1/generate` (replace `<YOUR_TG_KEY>` with the returned `api_key`):**
 
 ```bash
-curl -s http://localhost:8000/v1/metrics
+curl -i -X POST http://localhost:8000/v1/generate \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: <YOUR_TG_KEY>" \
+  -d '{
+    "prompt": "Summarize what an LLM proxy gateway does in one sentence.",
+    "model": "gemini-2.5-flash",
+    "upstream_mode": "mock_normal",
+    "bypass_cache": false
+  }'
 ```
 
-## Load & Verification Test
+*(Send twice to see `X-Cache: MISS` → `X-Cache: HIT`.)*
 
-Once the TODO stubs are implemented, run the asyncio load test against the running server:
+**3. Forward any external API via `/v1/proxy`:**
 
 ```bash
-python3 tests/test_load.py
+curl -i -X POST http://localhost:8000/v1/proxy \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: <YOUR_TG_KEY>" \
+  -d '{
+    "method": "GET",
+    "url": "https://jsonplaceholder.typicode.com/posts/1",
+    "headers": null,
+    "body": null,
+    "use_cache": true
+  }'
 ```
+
+**4. Fetch observability metrics:**
+
+```bash
+curl -s http://localhost:8000/api/metrics
+```
+
+## Test Evidence
+
+Automated test suite implemented in `tests/test_api.py` using `pytest` and FastAPI `TestClient` against an isolated temporary SQLite database. Full details are documented in [`tests/TEST_CASES.md`](tests/TEST_CASES.md).
+
+**Run command:**
+
+```bash
+python -m pytest -v
+```
+
+**Verified Result:** **`15 passed in 4.76s`** (Python 3.14.4, pytest 9.2.0)
+
+| Group | ID | Test Case | Type | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **Tenant CRUD** | **TC-01** | `test_tc01_create_tenant_valid` — `POST /api/tenants` returns `201` with `tg_...` key | Positive | PASSED |
+| **Tenant CRUD** | **TC-02** | `test_tc02_create_tenant_duplicate_or_invalid_rpm` — rejects duplicate (`400`) or invalid limit (`422`) | Negative | PASSED |
+| **Tenant CRUD** | **TC-03** | `test_tc03_list_tenants_returns_masked_keys` — `GET /api/tenants` masks API keys | Positive | PASSED |
+| **Tenant CRUD** | **TC-04** | `test_tc04_update_tenant_rpm_limit` — `PATCH /api/tenants/{id}` persists updated limit | Positive | PASSED |
+| **Tenant CRUD** | **TC-05** | `test_tc05_delete_tenant_removes_from_db` — `DELETE /api/tenants/{id}` cascades log cleanup | Positive | PASSED |
+| **Auth & Gateway** | **TC-06** | `test_tc06_generate_missing_or_invalid_api_key` — rejects missing/bad `X-API-Key` (`401`) | Negative | PASSED |
+| **Auth & Gateway** | **TC-07** | `test_tc07_generate_deactivated_tenant_forbidden` — blocks inactive tenant (`403`) | Negative | PASSED |
+| **Auth & Gateway** | **TC-08** | `test_tc08_identical_prompt_hits_cache` — same tenant gets `MISS` → `HIT`, faster latency | Positive | PASSED |
+| **Auth & Gateway** | **TC-09** | `test_tc09_rate_limit_isolates_noisy_neighbor` — Tenant A gets `429` + `Retry-After`; Tenant B stays `200` | Negative | PASSED |
+| **Error Safety** | **TC-10** | `test_tc10_upstream_errors_logged_and_not_cached[mock_500-500]` — `500` logged, not cached | Negative | PASSED |
+| **Error Safety** | **TC-11** | `test_tc10_upstream_errors_logged_and_not_cached[mock_429-429]` — `429` logged, not cached | Negative | PASSED |
+| **Cache Isolation** | **TC-12** | `test_tc12_cache_isolated_per_tenant` — Tenant B gets `MISS` on Tenant A's cached prompt | Security | PASSED |
+| **Generic Proxy** | **TC-13** | `test_tc13_proxy_enforces_auth_and_rate_limit` — `/v1/proxy` enforces `401` and `429` + `Retry-After` | Negative | PASSED |
+| **Generic Proxy** | **TC-14** | `test_tc14_proxy_caches_only_200_get_responses` — caches `GET 200` only; skips `POST 200` & `GET 500` | Safety | PASSED |
+| **Persistence** | **TC-15** | `test_tc11_schema_auto_init_and_persistence` — auto-inits tables and persists across reconnects | Positive | PASSED |
+
+*(Add screenshots to `docs/` and link them here before final submission: `pytest -v` output, `docker ps` healthy status, and a `200 OK` vs `429` noisy-neighbor test.)*
+
+## Individual Contributions
+
+| Team Member | Role | Key Contributions |
+| :--- | :--- | :--- |
+| **Soubhanik Patra** | Architect, Backend & DevOps | Designed the 3-tier TokenGate architecture; built FastAPI REST API (`api/`), SQLite WAL schema, per-tenant SHA-256 cache, 24h sliding-window rate limiter, `/v1/generate` & `/v1/proxy`, retry/mock engine; wrote `tests/test_api.py` (15/15 passing) and `tests/TEST_CASES.md`; containerized backend (`Dockerfile.backend`, `docker-compose.yml`, `.dockerignore`); built prototype Streamlit dashboard (`ui/`). |
+| **[Teammate's Name]** | Frontend Engineer | Built the React + Vite web frontend (`frontend/`) and integrated it with the FastAPI REST API. |

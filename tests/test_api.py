@@ -1,7 +1,7 @@
 """
 TokenGate Automated Test Suite (tests/test_api.py).
 
-Covers all 11 specification test cases (TC-01 through TC-11):
+Covers all 14 test functions (TC-01 through TC-14; 15 parametrized test executions):
     - Positive CRUD, caching, and persistence tests
     - Negative validation, auth, kill-switch, rate-limiting, and error-caching tests
 
