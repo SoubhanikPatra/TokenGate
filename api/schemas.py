@@ -2,7 +2,7 @@
 TokenGate Request & Response Schemas (api/schemas.py).
 
 Why Pydantic models?
-    - Automatic input validation: FastAPI rejects bad payloads (e.g. `rpm_limit=0`,
+    - Automatic input validation: FastAPI rejects bad payloads (e.g. `daily_limit=0`,
       blank names, or invalid `upstream_mode` values) with a clear HTTP 422 error
       before our route handler even runs.
     - Self-documenting API: These models automatically power the interactive
@@ -11,7 +11,7 @@ Why Pydantic models?
       full tenant API key in list/stats endpoints (only masked keys are returned).
 """
 
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
 # Allowed values for `upstream_mode` in POST /v1/generate.
@@ -33,11 +33,11 @@ class TenantCreate(BaseModel):
         description="Unique human-readable name for the client app or team member.",
         examples=["team-alpha"],
     )
-    rpm_limit: int = Field(
+    daily_limit: int = Field(
         ...,
         gt=0,
         le=10000,
-        description="Maximum requests allowed per rolling 60-second window (must be > 0).",
+        description="Maximum requests allowed per rolling 86400-second (24-hour) window (must be > 0).",
         examples=[5],
     )
     is_active: bool = Field(
@@ -59,11 +59,11 @@ class TenantUpdate(BaseModel):
     """
     Payload for PATCH /api/tenants/{id}.
 
-    All fields are optional so callers can update just `rpm_limit`, just the
+    All fields are optional so callers can update just `daily_limit`, just the
     `is_active` kill switch, or both in a single request.
     """
 
-    rpm_limit: Optional[int] = Field(
+    daily_limit: Optional[int] = Field(
         default=None,
         gt=0,
         le=10000,
@@ -86,7 +86,7 @@ class TenantCreateResponse(BaseModel):
     id: int
     name: str
     api_key: str
-    rpm_limit: int
+    daily_limit: int
     is_active: bool
     created_at: str
 
@@ -102,10 +102,10 @@ class TenantStatsResponse(BaseModel):
     id: int
     name: str
     masked_api_key: str
-    rpm_limit: int
+    daily_limit: int
     is_active: bool
     created_at: str
-    rpm_used_60s: int = 0
+    daily_used_86400s: int = 0
     total_requests: int = 0
     cache_hits: int = 0
     error_count: int = 0
@@ -163,6 +163,70 @@ class GenerateResponse(BaseModel):
     latency_ms: float
     est_tokens: int
     upstream_mode: str
+    retries_used: int = 0
+
+
+# ==============================================================================
+# Generic HTTP Proxy Schemas (POST /v1/proxy)
+# ==============================================================================
+
+ProxyMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+
+
+class ProxyRequest(BaseModel):
+    """Payload accepted by POST /v1/proxy."""
+
+    method: ProxyMethod = Field(
+        default="GET",
+        description="HTTP method to forward to the upstream URL.",
+        examples=["GET"],
+    )
+    url: str = Field(
+        ...,
+        min_length=1,
+        description="Target upstream URL (http:// or https://).",
+        examples=["https://api.example.com/v1/resource"],
+    )
+    headers: Optional[Dict[str, str]] = Field(
+        default=None,
+        description="Optional HTTP headers to forward to the upstream target.",
+    )
+    body: Optional[Any] = Field(
+        default=None,
+        description="Optional request body (JSON object, string, etc.) to forward.",
+    )
+    use_cache: bool = Field(
+        default=False,
+        description="If true, read/write cache only for HTTP 200 GET responses with non-empty text.",
+    )
+
+    @field_validator("method", mode="before")
+    @classmethod
+    def normalize_method(cls, value: Any) -> Any:
+        """Strip whitespace and uppercase the HTTP method before Literal validation."""
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        """Ensure the upstream URL is non-empty and uses http or https."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("URL must not be empty or whitespace only.")
+        if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+            raise ValueError("URL must start with 'http://' or 'https://'.")
+        return cleaned
+
+
+class ProxyResponse(BaseModel):
+    """Standardized response returned by POST /v1/proxy."""
+
+    status_code: int
+    response_body: str
+    cache_hit: bool
+    latency_ms: float
     retries_used: int = 0
 
 

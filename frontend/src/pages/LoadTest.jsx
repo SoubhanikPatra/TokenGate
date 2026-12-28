@@ -1,17 +1,17 @@
 import { useState } from 'react'
 import { Play } from 'lucide-react'
 import { ActionForm, Status } from '../ui'
-import { model } from '../workspace'
+import { duration, model } from '../api'
 
 export function LoadTest({ call, refresh }) {
   const [rows, setRows] = useState([])
   const last = rows.at(-1)
-  const passed = last?.code === 200 && rows.some(r => r.code === 429)
+  const passed = last?.code === 200 && rows.slice(0, -1).every((r, i) => r.code === (i < 2 ? 200 : 429))
 
   async function run({ count }) {
     setRows([])
     const tag = Date.now().toString().slice(-7)
-    const create = (name, rpm_limit) => call('/api/tenants', 'POST', { name: name + tag, rpm_limit })
+    const create = (name, daily_limit) => call('/api/tenants', 'POST', { name: name + tag, daily_limit })
     try {
       const burst = await create('Burst-', 2)
       const control = await create('Control-', 5)
@@ -22,8 +22,8 @@ export function LoadTest({ call, refresh }) {
           const res = await call('/v1/generate', 'POST', body, api_key)
           setRows(old => [...old, { name, code: 200, detail: res.latency_ms + ' ms' }])
         } catch (err) {
-          if (err.status !== 429) throw err
-          setRows(old => [...old, { name, code: 429, detail: 'Retry in ' + err.retry + 's' }])
+          if (err.status !== 429 || !err.retry) throw err
+          setRows(old => [...old, { name, code: 429, detail: 'Retry in ' + duration(err.retry) }])
         }
       }
     } finally { refresh() }
@@ -31,7 +31,7 @@ export function LoadTest({ call, refresh }) {
   return <div className="split">
     <section><ActionForm label={<><Play/>Run isolation test</>} submit={run}>
       <h2>Tenant isolation</h2>
-      <p>Create two tenants. Send a burst to the first (2 RPM), then a single request to the second (5 RPM). Only the first should hit its rate limit.</p>
+      <p>Send a burst to a new tenant with a 2-request limit, then one request to a second tenant with a 5-request limit. Only the first should reach its 24-hour limit.</p>
       <p>This uses mock responses. Test tenants, logs and cache entries remain in this workspace.</p>
       <label>Burst size<input type="number" name="count" min="3" max="10" defaultValue="5" required/></label>
     </ActionForm></section>

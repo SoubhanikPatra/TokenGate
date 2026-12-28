@@ -8,8 +8,8 @@ export function Tenants({ tenants, call, refresh, remember, keys, apiKey, setKey
   const [removing, confirm] = useState(false)
   const close = () => { edit(null); confirm(false) }
 
-  async function save({ name, rpm, active }) {
-    const body = { rpm_limit: Number(rpm), is_active: !!active }
+  async function save({ name, limit, active }) {
+    const body = { daily_limit: Number(limit), is_active: !!active }
     if (tenant.id) {
       const path = '/api/tenants/' + tenant.id
       if (removing) await call(path, 'DELETE')
@@ -33,7 +33,7 @@ export function Tenants({ tenants, call, refresh, remember, keys, apiKey, setKey
         Tenant: t => <Tenant id={t.id} name={t.name}/>,
         'API key': t => t.masked_api_key,
         Status: t => t.is_active ? <span className="good">Active</span> : 'Disabled',
-        'RPM used': t => t.rpm_used_60s + ' / ' + t.rpm_limit,
+        'Used / limit · 24h': t => t.daily_used_86400s + ' / ' + t.daily_limit,
         Requests: t => format(t.total_requests),
         'Cache hits': t => format(t.cache_hits),
         Errors: t => t.error_count,
@@ -46,11 +46,11 @@ export function Tenants({ tenants, call, refresh, remember, keys, apiKey, setKey
         <a className="primary" href="#playground">Open playground <ArrowRight/></a>
       </>}
       {removing && <ActionForm label="Delete tenant" danger submit={save}>
-        <p>Revoke {tenant.name}’s key and permanently delete all its request logs.</p>
+        <p>Revoke {tenant.name}’s key and permanently delete its request logs and cached responses.</p>
       </ActionForm>}
       {!tenant.api_key && !removing && <ActionForm label={tenant.id ? 'Save changes' : 'Create tenant'} submit={save}>
         {!tenant.id && <label>Tenant name<input name="name" maxLength="100" required placeholder="e.g. Atlas AI"/></label>}
-        <label>Requests per minute<input type="number" min="1" max="10000" name="rpm" defaultValue={tenant.rpm_limit || 5} required/></label>
+        <label>Requests per rolling 24 hours<input type="number" min="1" max="10000" name="limit" defaultValue={tenant.daily_limit || 5} required/></label>
         <label className="row"><input type="checkbox" name="active" defaultChecked={tenant.is_active ?? true}/>Active</label>
         {tenant.id && <button type="button" onClick={() => confirm(true)} className="bad"><Trash2/>Delete tenant</button>}
       </ActionForm>}

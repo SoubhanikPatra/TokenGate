@@ -1,0 +1,58 @@
+# TokenGate Docker Compose configuration (Mode B: Dockerized 3-Tier Execution)
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: tokengate-backend
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - TOKENGATE_DB_PATH=/app/data/tokengate.db
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - tokengate-net
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null && wget -qO- http://127.0.0.1/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - tokengate-net
+
+  ui:
+    build:
+      context: .
+      dockerfile: ui/Dockerfile
+    container_name: tokengate-ui
+    ports:
+      - "8501:8501"
+    env_file:
+      - .env
+    environment:
+      - API_BASE_URL=http://backend:8000
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - tokengate-net
+
+networks:
+  tokengate-net:
+    driver: bridge

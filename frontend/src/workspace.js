@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react'
 import { request, snapshot, totals } from './api'
 import { sample, simulate, demoKey } from './demo'
 
-export const model = 'gemini-2.5-flash'
 const empty = { logs: [], tenants: [], cache: [], metrics: totals([]) }
 const stamp = data => ({ ...data, time: Date.now() / 1000, ready: data !== empty })
 

@@ -19,7 +19,7 @@ const pages = {
   dashboard: ['Dashboard', LayoutDashboard, Dashboard],
   logs: ['Request logs', ListTree, Logs],
   tenants: ['Tenants', Users, Tenants],
-  cache: ['Prompt cache', Database, Cache],
+  cache: ['API cache', Database, Cache],
   playground: ['Playground', SquareTerminal, Playground],
   test: ['Load test', Gauge, LoadTest],
 }
@@ -95,7 +95,7 @@ function Workspace({ demo, switchMode }) {
 }
 
 function App() {
-  const [demo, setDemo] = useState(localStorage.workspace !== 'api')
+  const [demo, setDemo] = useState(localStorage.workspace === 'demo')
   return <Workspace key={String(demo)} demo={demo} switchMode={next => {
     localStorage.workspace = next ? 'demo' : 'api'
     setDemo(next)

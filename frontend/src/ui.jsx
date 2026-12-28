@@ -5,8 +5,8 @@ export function IconButton({ label, icon: Icon, className = 'plain', onClick }) 
   return <button type="button" title={label} aria-label={label} className={className} onClick={onClick}><Icon/></button>
 }
 
-export function Select({ icon: Icon, label, value, change, options, field, disabled }) {
-  const select = <select aria-label={label} disabled={disabled} value={value} onChange={e => change(e.target.value)}>
+export function Select({ icon: Icon, label, value, change, options, field, disabled, name }) {
+  const select = <select name={name} aria-label={label} disabled={disabled} value={value} onChange={e => change(e.target.value)}>
     {options.map(([id, text]) => <option key={id} value={id}>{text}</option>)}
   </select>
   if (field) return <label>{label}{select}</label>
@@ -65,7 +65,8 @@ export function Tenant({ id, name }) {
 }
 
 export function Status({ code }) {
-  const [tone, label] = code === 200 ? ['good','OK'] : code === 429 ? ['warn','Limited'] : ['bad','Error']
+  const [tone, label] = code >= 200 && code < 300 ? ['good','OK']
+    : code >= 300 && code < 400 ? ['warn','Redirect'] : code === 429 ? ['warn','Limited'] : ['bad','Error']
   return <span className={'badge ' + tone}><b/>{code} {label}</span>
 }
 

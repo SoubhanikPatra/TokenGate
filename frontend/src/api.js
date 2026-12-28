@@ -1,21 +1,32 @@
-// Vite forwards these relative URLs to the gateway during development.
+export const model = 'gemini-3.5-flash-lite'
+
+// Vite and Nginx forward relative URLs, including the gateway's response headers.
 export async function request(path, method = 'GET', body, key) {
   const headers = { 'Content-Type': 'application/json' }
   if (key) headers['X-API-Key'] = key
+  const gateway = path.startsWith('/v1/')
   const res = await fetch(path, {
     method, headers, body: JSON.stringify(body),
-    signal: AbortSignal.timeout(method === 'GET' ? 6000 : 35000),
+    signal: AbortSignal.timeout(gateway ? 210000 : 10000),
   })
-  const data = await res.json().catch(() => ({}))
-  if (!res.ok) {
-    const detail = Array.isArray(data.detail) ? data.detail[0].msg : data.detail
+  const data = await res.json().catch(() => null)
+  const cache = res.headers.get('X-Cache')
+  if (!res.ok || data === null) {
+    const detail = Array.isArray(data?.detail) ? data.detail[0]?.msg : data?.detail
     const message = typeof detail === 'string' ? detail : 'Cannot reach the gateway. Check the API server.'
     throw Object.assign(new Error(message), {
-      status: res.status, retry: Number(res.headers.get('Retry-After') || data.retry_after_seconds),
-      retries: data.retries_used, cache: res.headers.get('X-Cache'),
+      status: res.status, retry: Number(res.headers.get('Retry-After') || data?.retry_after_seconds || 0),
+      retries: data?.retries_used, cache,
     })
   }
-  return data
+  return gateway ? { ...data, cache, status: res.status } : data
+}
+
+export function duration(seconds) {
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor(seconds / 60) % 60
+  const rest = seconds % 60
+  return [hours && hours + 'h', minutes && minutes + 'm', rest && rest + 's'].filter(Boolean).join(' ') || '0s'
 }
 
 export async function snapshot() {

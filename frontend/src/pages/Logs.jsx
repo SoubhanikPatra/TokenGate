@@ -19,9 +19,9 @@ export function Recent({ logs, time, full }) {
     {!full && <div className="between"><h2>Recent requests</h2><a className="more" href="#logs">View all <ArrowRight/></a></div>}
     <Table rows={logs} empty={empty} onSelect={inspect} columns={{
       Tenant: tenant,
-      Upstream: r => r.upstream_mode === 'live_gemini' ? 'Gemini' : r.upstream_mode.replace('mock_', 'Mock '),
+      Upstream: r => r.upstream_mode === 'live_gemini' ? 'Gemini' : r.upstream_mode.replace('mock_', 'Mock ').replace('proxy', 'HTTP proxy'),
       Status: r => <Status code={r.status_code}/>,
-      Cache: r => r.cache_hit ? <span className="good row"><Zap size={14}/>Hit</span> : r.status_code === 200 ? 'Miss' : '—',
+      Cache: r => r.cache_hit ? <span className="good row"><Zap size={14}/>Hit</span> : r.upstream_mode === 'proxy' ? 'No hit' : r.status_code === 200 ? 'Miss' : '—',
       Latency: r => format(r.latency_ms) + ' ms',
       Tokens: r => format(r.est_tokens),
       Time: r => <span title={timestamp(r)}>{full ? clock(r.created_at) : elapsed(time - r.created_at)}</span>,
@@ -32,7 +32,7 @@ export function Recent({ logs, time, full }) {
       {log.error_message && <p className="bad">{log.error_message}</p>}
       <p>{timestamp(log)} · {log.upstream_mode}</p>
       <p>{log.latency_ms.toFixed(2)} ms · {log.est_tokens} estimated tokens · {log.cache_hit ? 'Cache hit' : 'No cache hit'}</p>
-      {log.prompt_hash && <div><small>Prompt hash</small><code>{log.prompt_hash}</code></div>}
+      {log.prompt_hash && <div><small>Cache hash</small><code>{log.prompt_hash}</code></div>}
     </Dialog>}
   </section>
 }
