@@ -42,7 +42,7 @@ Strict three-tier separation: **the frontend never accesses SQLite directly**—
 
 ```text
 .
-├── api/
+├── backend/
 │   ├── __init__.py
 │   ├── main.py              # FastAPI app, routes, CORS, lifespan init_db()
 │   ├── database.py          # SQLite connection, WAL mode, schema auto-init
@@ -59,7 +59,7 @@ Strict three-tier separation: **the frontend never accesses SQLite directly**—
 ├── .gitignore
 ├── .dockerignore
 ├── requirements.txt
-├── Dockerfile.backend       # python:3.12-slim, port 8000
+├── backend/Dockerfile       # python:3.12-slim, port 8000
 ├── docker-compose.yml       # Orchestrated containers + bridge network + ./data volume
 └── README.md
 ```
@@ -94,7 +94,7 @@ In **Terminal 1** (from the project root):
 python3 -m venv .venv
 source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-uvicorn api.main:app --reload --port 8000
+uvicorn backend.main:app --reload --port 8000
 ```
 
 * SQLite is auto-initialized at `./data/tokengate.db` with WAL mode enabled.
@@ -257,5 +257,5 @@ python -m pytest -v
 
 | Team Member | Role | Key Contributions |
 | :--- | :--- | :--- |
-| **Soubhanik Patra** | Architect, Backend & DevOps | Designed the 3-tier TokenGate architecture; built FastAPI REST API (`api/`), SQLite WAL schema, per-tenant SHA-256 cache, 24h sliding-window rate limiter, `/v1/generate` & `/v1/proxy`, retry/mock engine; wrote `tests/test_api.py` (21/21 passing) and `tests/TEST_CASES.md`; containerized backend (`Dockerfile.backend`, `docker-compose.yml`, `.dockerignore`); built prototype Streamlit dashboard (`ui/`). |
+| **Soubhanik Patra** | Architect, Backend & DevOps | Designed the 3-tier TokenGate architecture; built FastAPI REST API (`backend/`), SQLite WAL schema, per-tenant SHA-256 cache, 24h sliding-window rate limiter, `/v1/generate` & `/v1/proxy`, retry/mock engine; wrote `tests/test_api.py` (21/21 passing) and `tests/TEST_CASES.md`; containerized backend (`backend/Dockerfile`, `docker-compose.yml`, `.dockerignore`); built prototype Streamlit dashboard (`ui/`). |
 | **[Teammate's Name]** | Frontend Engineer | Built the React + Vite web frontend (`frontend/`) and integrated it with the FastAPI REST API. |

@@ -18,8 +18,8 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from api.database import db_session, init_db
-from api.main import app
+from backend.database import db_session, init_db
+from backend.main import app
 
 
 # ==============================================================================
@@ -31,7 +31,7 @@ def isolated_db_path(tmp_path, monkeypatch):
     """
     Point TokenGate's database layer at a brand-new temp SQLite file for each test.
 
-    Because `api.database.get_db_path()` reads `TOKENGATE_DB_PATH` dynamically
+    Because `backend.database.get_db_path()` reads `TOKENGATE_DB_PATH` dynamically
     on every call, monkeypatching the environment variable cleanly isolates
     every test without modifying any application code.
     """
@@ -204,7 +204,7 @@ def test_tc08_identical_prompt_hits_cache(client: TestClient):
     tenant = _create_tenant(client, name="team-cache", daily_limit=10)
     payload = {
         "prompt": "What is a SHA-256 hash?",
-        "model": "gemini-2.5-flash",
+        "model": "gemini-3.5-flash-lite",
         "bypass_cache": False,
         "upstream_mode": "mock_normal",
     }
@@ -364,7 +364,7 @@ def test_tc12_cache_isolated_per_tenant(client: TestClient):
     tenant_b = _create_tenant(client, name="cache-tenant-b", daily_limit=10)
     payload = {
         "prompt": "Secret tenant prompt",
-        "model": "gemini-2.5-flash",
+        "model": "gemini-3.5-flash-lite",
         "bypass_cache": False,
         "upstream_mode": "mock_normal",
     }
@@ -450,7 +450,7 @@ def test_tc14_proxy_caches_only_200_get_responses(client: TestClient, monkeypatc
         return None
 
     monkeypatch.setattr(httpx.AsyncClient, "request", mock_request)
-    monkeypatch.setattr("api.gateway.asyncio.sleep", no_sleep)
+    monkeypatch.setattr("backend.gateway.asyncio.sleep", no_sleep)
 
     tenant = _create_tenant(client, name="proxy-cache-team", daily_limit=20)
     headers = {"X-API-Key": tenant["api_key"]}
@@ -672,7 +672,7 @@ def test_tc19_upstream_500_counts_toward_daily_limit(client: TestClient, monkeyp
     async def no_sleep(_seconds):
         return None
 
-    monkeypatch.setattr("api.gateway.asyncio.sleep", no_sleep)
+    monkeypatch.setattr("backend.gateway.asyncio.sleep", no_sleep)
 
     tenant = _create_tenant(client, name="err-quota-team", daily_limit=1)
     headers = {"X-API-Key": tenant["api_key"]}
