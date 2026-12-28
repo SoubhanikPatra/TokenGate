@@ -1,51 +1,43 @@
-# TokenGate Docker Compose configuration (Mode B: Dockerized Execution)
-# Starts and wires together the application services and shared network.
+# TokenGate Docker Compose configuration (Mode B: Dockerized 3-Tier Execution)
 services:
-  # FastAPI backend service. Other containers on `tokengate-net` can reach
-  # this service by its DNS name: http://backend:8000
   backend:
     build:
-      # Build context is the project root (filtered by .dockerignore)
       context: .
-      # Use our custom backend Dockerfile instead of a default `Dockerfile`
-      dockerfile: Dockerfile.backend
-
-    # Fixed, readable name for `docker logs`, `docker inspect`, etc.
+      dockerfile: backend/Dockerfile
     container_name: tokengate-backend
-
-    # Port mapping (HOST:CONTAINER) -> exposes http://localhost:8000 on the host
     ports:
       - "8000:8000"
-
-    # Bulk-load runtime config & secrets (e.g., GEMINI_API_KEY) from local .env
-    # so secrets are never hardcoded here or baked into the image
     env_file:
       - .env
-
-    # Explicit override guaranteeing api/database.py writes SQLite inside the
-    # mounted /app/data volume rather than ephemeral container storage
     environment:
       - TOKENGATE_DB_PATH=/app/data/tokengate.db
-
-    # Bind-mount host ./data to container /app/data so tokengate.db (tenants,
-    # prompt cache, and request logs) persists across restarts and rebuilds
     volumes:
       - ./data:/app/data
-
-    # Periodically verify FastAPI + SQLite are actually responding (not just running)
-    # Uses Python's stdlib urllib because python:3.12-slim has no curl installed
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
-      interval: 10s   # Run check every 10 seconds
-      timeout: 5s     # Fail a single check if no response within 5 seconds
-      retries: 3      # Mark container (unhealthy) after 3 consecutive failures
-
-    # Attach backend to the isolated bridge network defined below
+      interval: 10s
+      timeout: 5s
+      retries: 3
     networks:
       - tokengate-net
 
-# Custom virtual networks for container-to-container communication.
-# Add the React frontend service to `tokengate-net` later so it can talk to `backend`.
+  ui:
+    build:
+      context: .
+      dockerfile: ui/Dockerfile
+    container_name: tokengate-ui
+    ports:
+      - "8501:8501"
+    env_file:
+      - .env
+    environment:
+      - API_BASE_URL=http://backend:8000
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - tokengate-net
+
 networks:
   tokengate-net:
     driver: bridge

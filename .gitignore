@@ -44,3 +44,5 @@ pnpm-debug.log*
 
 # zip folders
 *.zip
+
+*.Identifier
