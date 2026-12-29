@@ -36,22 +36,22 @@ services:
     networks:
       - tokengate-net
 
-  ui:
-    build:
-      context: .
-      dockerfile: ui/Dockerfile
-    container_name: tokengate-ui
-    ports:
-      - "8501:8501"
-    env_file:
-      - .env
-    environment:
-      - API_BASE_URL=http://backend:8000
-    depends_on:
-      backend:
-        condition: service_healthy
-    networks:
-      - tokengate-net
+  # ui:
+  #   build:
+  #     context: .
+  #     dockerfile: ui/Dockerfile
+  #   container_name: tokengate-ui
+  #   ports:
+  #     - "8501:8501"
+  #   env_file:
+  #     - .env
+  #   environment:
+  #     - API_BASE_URL=http://backend:8000
+  #   depends_on:
+  #     backend:
+  #       condition: service_healthy
+  #   networks:
+  #     - tokengate-net
 
 networks:
   tokengate-net:
