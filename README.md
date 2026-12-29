@@ -11,7 +11,7 @@ Strict three-tier separation: **the frontend never accesses SQLite directly**—
 ```text
 +-----------------------------------+
 |  Tier 1: Web Frontend             |
-|  React + Vite (frontend/)         |
+|  React + Nginx on port 8080       |
 |  (or Streamlit ui/ on port 8501)  |
 +-----------------+-----------------+
                   | HTTP / JSON (REST API)
@@ -48,7 +48,7 @@ Strict three-tier separation: **the frontend never accesses SQLite directly**—
 │   ├── database.py          # SQLite connection, WAL mode, schema auto-init
 │   ├── schemas.py           # Pydantic v2 request/response models
 │   └── gateway.py           # Auth, 24h sliding-window limiter, per-tenant SHA-256 cache, retry/mock engine
-├── frontend/                # React + Vite web frontend
+├── frontend/                # React, Vite, Dockerfile and Nginx config
 ├── ui/
 │   └── app.py               # Prototype Streamlit dashboard (optional)
 ├── tests/
@@ -69,7 +69,7 @@ Strict three-tier separation: **the frontend never accesses SQLite directly**—
 1. **Clone the repository**
 
    ```bash
-   git clone <your-repo-url>
+   git clone https://github.com/SoubhanikPatra/TokenGate.git
    cd TokenGate
    ```
 
@@ -108,11 +108,11 @@ In **Terminal 2**:
 
   ```bash
   cd frontend
-  npm install
+  npm ci
   npm run dev
   ```
 
-  *(Ensure `frontend/vite.config.js` proxies `/api`, `/v1`, and `/health` to `http://localhost:8000` so the browser can read `X-Cache` and `Retry-After` headers.)*
+  Open [the dashboard](http://localhost:5173). Vite forwards gateway requests to `127.0.0.1:8000`.
 
 * **Prototype Streamlit Dashboard (optional):**
 
@@ -125,18 +125,22 @@ In **Terminal 2**:
 
 Run TokenGate in containers orchestrated by Docker Compose on a shared bridge network (`tokengate-net`), with `./data:/app/data` bind-mounted so SQLite persists across restarts.
 
-> **Note:** Stop any local Mode A servers first so port `8000` (and frontend port) are free.
+Use the root `.env` from setup above. Leave the Gemini key blank for mock requests. Ports `8000`, `8080` and `8501` must be available.
 
 ### 1. Build and Start Containers
 
 ```bash
-docker compose up --build -d
+docker compose up -d --build --wait
 ```
+
+Open [React](http://localhost:8080) and look for **Gateway online**. Create a tenant, open the Playground and send the same mock prompt twice to see `MISS` then `HIT`. [API docs](http://localhost:8080/docs) and [Streamlit](http://localhost:8501) are also available.
+
+See the [frontend guide](frontend/README.md) for Gemini setup and the [integration notes](docs/FRONTEND_INTEGRATION.md) for the Docker steps and checks.
 
 ### 2. Verify & Inspect
 
 ```bash
-docker ps                                      # Confirm container(s) are Up and (healthy)
+docker compose ps                              # Check this project's services
 docker compose logs -f backend                 # Inspect live backend logs
 docker network inspect tokengate_tokengate-net # Verify isolated bridge network
 ```
@@ -186,7 +190,7 @@ curl -i -X POST http://localhost:8000/v1/generate \
   -H "X-API-Key: <YOUR_TG_KEY>" \
   -d '{
     "prompt": "Summarize what an LLM proxy gateway does in one sentence.",
-    "model": "gemini-2.5-flash",
+    "model": "gemini-3.5-flash-lite",
     "upstream_mode": "mock_normal",
     "bypass_cache": false
   }'
@@ -258,4 +262,4 @@ python -m pytest -v
 | Team Member | Role | Key Contributions |
 | :--- | :--- | :--- |
 | **Soubhanik Patra** | Architect, Backend & DevOps | Designed the 3-tier TokenGate architecture; built FastAPI REST API (`backend/`), SQLite WAL schema, per-tenant SHA-256 cache, 24h sliding-window rate limiter, `/v1/generate` & `/v1/proxy`, retry/mock engine; wrote `tests/test_api.py` (21/21 passing) and `tests/TEST_CASES.md`; containerized backend (`backend/Dockerfile`, `docker-compose.yml`, `.dockerignore`); built prototype Streamlit dashboard (`ui/`). |
-| **[Teammate's Name]** | Frontend Engineer | Built the React + Vite web frontend (`frontend/`) and integrated it with the FastAPI REST API. |
+| **Abhinav Kumar** | Frontend Engineer | Built the React dashboard, connected it to FastAPI and added the Nginx frontend container to Compose. |
