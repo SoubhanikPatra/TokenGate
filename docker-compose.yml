@@ -1,9 +1,10 @@
 # TokenGate Docker Compose configuration (Mode B: Dockerized 3-Tier Execution)
+
 services:
   backend:
     build:
       context: .
-      dockerfile: backend/Dockerfile
+      dockerfile: backend/Dockerfile.backend
     container_name: tokengate-backend
     ports:
       - "8000:8000"
@@ -22,7 +23,9 @@ services:
       - tokengate-net
 
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.frontend
     ports:
       - "127.0.0.1:8080:80"
     depends_on:
@@ -35,23 +38,6 @@ services:
       retries: 3
     networks:
       - tokengate-net
-
-  # ui:
-  #   build:
-  #     context: .
-  #     dockerfile: ui/Dockerfile
-  #   container_name: tokengate-ui
-  #   ports:
-  #     - "8501:8501"
-  #   env_file:
-  #     - .env
-  #   environment:
-  #     - API_BASE_URL=http://backend:8000
-  #   depends_on:
-  #     backend:
-  #       condition: service_healthy
-  #   networks:
-  #     - tokengate-net
 
 networks:
   tokengate-net:
