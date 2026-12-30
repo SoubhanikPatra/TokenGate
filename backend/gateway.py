@@ -35,6 +35,7 @@ load_dotenv()  # Reads .env into os.environ (does not override existing Docker/s
 
 # Rolling time window for per-tenant daily enforcement (86400 seconds / 24 hours).
 RATE_LIMIT_WINDOW_SECONDS = 86400.0
+# Timeout (in seconds) applied to outbound HTTP calls to Gemini and /v1/proxy targets.
 UPSTREAM_TIMEOUT_SECONDS = float(os.getenv("UPSTREAM_TIMEOUT_SECONDS", "60.0"))
 
 # Retry policy for transient upstream errors (429, 500, 502, 503, 504, timeouts).
@@ -74,6 +75,8 @@ def mask_api_key(api_key: str) -> str:
     Example:
         "tg_a1b2c3d4e5f678901234569x" -> "tg_a1b2...9x"
     """
+    # Keep prefix (`tg_` + 4 hex chars) and last 2 chars so operators can recognize
+    # which key is which without revealing the secret middle bytes.
     if not api_key or len(api_key) <= 10:
         return "tg_***"
     return f"{api_key[:7]}...{api_key[-2:]}"
@@ -106,12 +109,15 @@ def compute_proxy_hash(
     ensures requests with different Authorization or other headers never share
     a cached response.
     """
+    # Lowercase and trim header keys/values so "Authorization" and "authorization"
+    # produce the exact same hash, then sort keys via json.dumps(sort_keys=True).
     normalized_headers = (
         {k.strip().lower(): v.strip() for k, v in headers.items()}
         if headers
         else {}
     )
     headers_str = json.dumps(normalized_headers, sort_keys=True)
+    # Combine tenant scope + HTTP request fingerprint before hashing with SHA-256.
     cache_input = f"{tenant_id}:{method}:{url}:{headers_str}:{body_str}".encode("utf-8")
     return hashlib.sha256(cache_input).hexdigest()
 
@@ -196,15 +202,18 @@ def authenticate_tenant(api_key: Optional[str]) -> Optional[Dict[str, Any]]:
 
     Returns the tenant row as a dict if found, or None if missing/unknown.
     """
+    # Empty/missing keys short-circuit without touching SQLite.
     if not api_key or not api_key.strip():
         return None
 
+    # Exact match lookup against the UNIQUE `api_key` column.
     with db_session() as conn:
         row = conn.execute(
             "SELECT * FROM tenants WHERE api_key = ?",
             (api_key.strip(),),
         ).fetchone()
 
+    # Convert sqlite3.Row to a plain dict so callers don't depend on DB row objects.
     return dict(row) if row else None
 
 
@@ -229,9 +238,11 @@ def check_rate_limit(tenant_id: int, daily_limit: int) -> Tuple[bool, int, int]:
         - current_count: Number of requests already logged in the last 86400 seconds.
         - retry_after_seconds: Whole seconds until the oldest in-window request expires.
     """
+    # Compute the left edge of the trailing 24-hour (86400s) window.
     now = time.time()
     window_start = now - RATE_LIMIT_WINDOW_SECONDS
 
+    # Fetch both the count of in-window requests and the oldest timestamp in one query.
     with db_session() as conn:
         row = conn.execute(
             """
@@ -255,6 +266,7 @@ def check_rate_limit(tenant_id: int, daily_limit: int) -> Tuple[bool, int, int]:
             retry_after = 86400
         return False, current_count, retry_after
 
+    # Under quota -> allow request (retry_after = 0).
     return True, current_count, 0
 
 
@@ -277,10 +289,12 @@ def get_cached_response(prompt_hash: str) -> Optional[Dict[str, Any]]:
         if not row:
             return None
 
+        # Increment hit_count inside the same DB session before returning the entry.
         conn.execute(
             "UPDATE prompt_cache SET hit_count = hit_count + 1 WHERE prompt_hash = ?",
             (prompt_hash,),
         )
+        # Keep the returned dict consistent with the updated DB value.
         result = dict(row)
         result["hit_count"] += 1
         return result
@@ -300,10 +314,13 @@ def save_cached_response(
     HTTP 200 AND `response_text` is non-empty. We double-check non-empty text
     here as an extra guardrail so errors can never pollute the cache.
     """
+    # Guardrail: never cache empty or whitespace-only responses.
     if not response_text or not response_text.strip():
         return
 
     with db_session() as conn:
+        # Upsert: insert a new cache entry, or refresh its value/timestamp if the hash
+        # already exists (e.g. when a caller explicitly passed `bypass_cache=True`).
         conn.execute(
             """
             INSERT INTO prompt_cache (prompt_hash, tenant_id, model, prompt_text, response_text, hit_count, created_at)
@@ -326,6 +343,7 @@ class UpstreamError(Exception):
     """Raised when the upstream provider (or mock simulator) fails after retries."""
 
     def __init__(self, status_code: int, message: str, retries_used: int) -> None:
+        # Carry the HTTP status, clean error message, and retry count back to the route.
         super().__init__(message)
         self.status_code = status_code
         self.message = message
@@ -347,6 +365,7 @@ async def _single_upstream_attempt(
     if upstream_mode == "mock_normal":
         # Brief sleep simulates real LLM latency so cache hits are visibly faster.
         await asyncio.sleep(0.12)
+        # Keep snippet short so mock replies stay readable in UI tables/logs.
         snippet = prompt if len(prompt) <= 120 else prompt[:117] + "..."
         mock_text = (
             f"[TokenGate Mock | {model}] Processed prompt: \"{snippet}\". "
@@ -372,6 +391,7 @@ async def _single_upstream_attempt(
             # Non-retryable configuration error: tell the user cleanly.
             return 503, None, "GEMINI_API_KEY is not set in environment / .env file."
 
+        # Build the Gemini REST URL and request body using the documented format.
         url = GEMINI_API_URL_TEMPLATE.format(model=model)
         payload = {
             "contents": [
@@ -382,6 +402,7 @@ async def _single_upstream_attempt(
         }
 
         try:
+            # Open an async HTTP client with the configured upstream timeout.
             async with httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT_SECONDS) as client:
                 response = await client.post(
                     url,
@@ -389,8 +410,10 @@ async def _single_upstream_attempt(
                     json=payload,
                 )
         except httpx.TimeoutException:
+            # Map client-side timeouts to HTTP 504 (Gateway Timeout) — retryable.
             return 504, None, f"Upstream Gemini request timed out after {UPSTREAM_TIMEOUT_SECONDS}s."
         except httpx.RequestError as exc:
+            # Map DNS/connection failures to HTTP 502 (Bad Gateway) — retryable.
             return 502, None, f"Network error calling Gemini API: {exc}"
 
         if response.status_code != 200:
@@ -402,13 +425,15 @@ async def _single_upstream_attempt(
                 err_msg = response.text[:200] or f"HTTP {response.status_code}"
             return response.status_code, None, f"Gemini API error ({response.status_code}): {err_msg}"
 
-        # Parse the generated text from Gemini's standard JSON structure.
+        # Parse the generated text from Gemini's standard JSON structure:
+        # {"candidates": [{"content": {"parts": [{"text": "..."}]}}]}
         try:
             data = response.json()
             candidates = data.get("candidates") or []
             if not candidates:
                 return 502, None, "Gemini returned HTTP 200 with no candidates."
             parts = candidates[0].get("content", {}).get("parts") or []
+            # Join all text parts (Gemini may split output across multiple part objects).
             text = "".join(part.get("text", "") for part in parts).strip()
             if not text:
                 return 502, None, "Gemini returned HTTP 200 with empty response text."
@@ -445,6 +470,7 @@ async def call_upstream_with_retry(
     last_status = 500
     last_error = "Unknown upstream error."
 
+    # Loop through initial try (attempt=0) plus up to MAX_RETRIES retries.
     for attempt in range(MAX_RETRIES + 1):
         status_code, text, err_msg = await _single_upstream_attempt(
             prompt=prompt,
@@ -470,6 +496,7 @@ async def call_upstream_with_retry(
         )
 
         if should_retry:
+            # Wait 0.5s after attempt 0, 1.0s after attempt 1 before trying again.
             await asyncio.sleep(BACKOFF_SECONDS[attempt])
             continue
 
@@ -480,6 +507,7 @@ async def call_upstream_with_retry(
             retries_used=attempt,
         )
 
+    # Defensive fallback (loop above always returns or raises).
     raise UpstreamError(
         status_code=last_status,
         message=last_error,
@@ -508,15 +536,18 @@ async def forward_proxy_with_retry(
     last_body = ""
     last_error: Optional[str] = "Unknown upstream proxy error."
 
+    # Build httpx kwargs dynamically so empty headers/body aren't sent unnecessarily.
     request_kwargs: Dict[str, Any] = {}
     if headers:
         request_kwargs["headers"] = headers
     if body is not None:
+        # Send dicts/lists as JSON (sets Content-Type automatically); raw strings as content.
         if isinstance(body, (dict, list)):
             request_kwargs["json"] = body
         else:
             request_kwargs["content"] = str(body)
 
+    # Attempt 0 is the initial call; attempts 1..MAX_RETRIES are retries after backoff.
     for attempt in range(MAX_RETRIES + 1):
         try:
             async with httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT_SECONDS) as client:
@@ -529,14 +560,17 @@ async def forward_proxy_with_retry(
                 else f"Upstream proxy returned HTTP {last_status}."
             )
         except httpx.TimeoutException:
+            # Treat timeouts as 504 so they qualify for bounded retry below.
             last_status = 504
             last_body = ""
             last_error = f"Upstream proxy request timed out after {UPSTREAM_TIMEOUT_SECONDS}s."
         except httpx.RequestError as exc:
+            # Treat connection/network failures as 502 so they qualify for bounded retry below.
             last_status = 502
             last_body = ""
             last_error = f"Network error calling upstream proxy target: {exc}"
 
+        # Retry only transient status codes while retries remain.
         should_retry = attempt < MAX_RETRIES and last_status in RETRYABLE_STATUS_CODES
         if should_retry:
             await asyncio.sleep(BACKOFF_SECONDS[attempt])

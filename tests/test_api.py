@@ -14,6 +14,7 @@ Run with:
     pytest -v
 """
 
+# NOTE: The suite has since grown to cover TC-01 through TC-20 (see sections below).
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -446,6 +447,7 @@ def test_tc14_proxy_caches_only_200_get_responses(client: TestClient, monkeypatc
             return httpx.Response(status_code=500, text="server-error")
         return httpx.Response(status_code=404, text="not-found")
 
+    # Disable backoff sleeps in this test so the retry assertions run instantly.
     async def no_sleep(_seconds):
         return None
 
@@ -669,6 +671,7 @@ def test_tc19_upstream_500_counts_toward_daily_limit(client: TestClient, monkeyp
     TC-19 (Quota Policy): Failed upstream 500 calls are logged in `request_logs`
     and currently count toward the tenant's `daily_limit`.
     """
+    # Disable backoff sleeps in this test so the retry assertions run instantly.
     async def no_sleep(_seconds):
         return None
 

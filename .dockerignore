@@ -1,12 +1,26 @@
+# Files and folders excluded from the Docker build context to keep images
+# small, fast to build, and free of local secrets/state.
+
+# Python virtual environment and bytecode caches
 .venv/
 __pycache__/
 *.pyc
+
+# Local secrets (injected at runtime via docker-compose `env_file`, never baked in)
 .env
+
+# Local SQLite database files (mounted at runtime as a volume)
 data/
+
+# Git history and test artifacts
 .git/
 .pytest_cache/
 tests/
+
+# Built separately by its own Dockerfile, or not needed inside the backend image
 frontend/
 docs/
+
+# Misc archives and Windows/WSL Zone.Identifier metadata files
 *.zip
 *.Identifier

@@ -23,6 +23,7 @@ UpstreamMode = Literal["mock_normal", "live_gemini", "mock_429", "mock_500"]
 # Tenant CRUD Schemas
 # ==============================================================================
 
+# Request payload for creating a new tenant (POST /api/tenants)
 class TenantCreate(BaseModel):
     """Payload for POST /api/tenants to register a new tenant."""
 
@@ -55,6 +56,7 @@ class TenantCreate(BaseModel):
         return cleaned
 
 
+# Request payload for updating an existing tenant's quota or kill switch (PATCH)
 class TenantUpdate(BaseModel):
     """
     Payload for PATCH /api/tenants/{id}.
@@ -63,6 +65,7 @@ class TenantUpdate(BaseModel):
     `is_active` kill switch, or both in a single request.
     """
 
+    # Note: enforces the rolling 86400s (24-hour) daily limit (description text below is legacy).
     daily_limit: Optional[int] = Field(
         default=None,
         gt=0,
@@ -75,6 +78,7 @@ class TenantUpdate(BaseModel):
     )
 
 
+# Returned once on creation (201) — the only place the raw `api_key` is exposed
 class TenantCreateResponse(BaseModel):
     """
     Returned ONCE by POST /api/tenants (201 Created).
@@ -91,6 +95,7 @@ class TenantCreateResponse(BaseModel):
     created_at: str
 
 
+# Safe tenant view returned by GET/PATCH — exposes only `masked_api_key` + live stats
 class TenantStatsResponse(BaseModel):
     """
     Returned by GET /api/tenants, GET /api/tenants/{id}, and PATCH /api/tenants/{id}.
@@ -105,7 +110,9 @@ class TenantStatsResponse(BaseModel):
     daily_limit: int
     is_active: bool
     created_at: str
+    # Live usage inside the trailing 24h (86400s) rate-limit window
     daily_used_86400s: int = 0
+    # Lifetime counters across all rows in `request_logs` for this tenant
     total_requests: int = 0
     cache_hits: int = 0
     error_count: int = 0
@@ -158,11 +165,16 @@ class GenerateResponse(BaseModel):
 
     response_text: str
     model: str
+    # Unique SHA-256 fingerprint of (tenant_id, model, prompt)
     prompt_hash: str
+    # True if served from `prompt_cache` without calling the upstream LLM
     cache_hit: bool
+    # End-to-end gateway latency in milliseconds
     latency_ms: float
+    # Rough token estimate (~4 chars/token) used for "Tokens Saved" observability
     est_tokens: int
     upstream_mode: str
+    # Number of retry attempts used before succeeding (0 = first attempt succeeded)
     retries_used: int = 0
 
 
@@ -170,6 +182,7 @@ class GenerateResponse(BaseModel):
 # Generic HTTP Proxy Schemas (POST /v1/proxy)
 # ==============================================================================
 
+# Allowed HTTP methods accepted by POST /v1/proxy.
 ProxyMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
 
@@ -200,6 +213,7 @@ class ProxyRequest(BaseModel):
         description="If true, read/write cache only for HTTP 200 GET responses with non-empty text.",
     )
 
+    # `mode="before"` runs before Pydantic's Literal check so lowercase methods like "get" pass.
     @field_validator("method", mode="before")
     @classmethod
     def normalize_method(cls, value: Any) -> Any:
@@ -223,7 +237,9 @@ class ProxyRequest(BaseModel):
 class ProxyResponse(BaseModel):
     """Standardized response returned by POST /v1/proxy."""
 
+    # Exact HTTP status returned by the upstream target (or 502/504 on gateway errors)
     status_code: int
+    # Raw text body from the upstream response (or cached entry)
     response_body: str
     cache_hit: bool
     latency_ms: float
@@ -248,14 +264,18 @@ class RequestLogEntry(BaseModel):
 
     id: int
     tenant_id: int
+    # Enriched via LEFT JOIN with `tenants` for display (may be None if unjoined)
     tenant_name: Optional[str] = None
+    # Hash of the prompt or proxied request (None for synthetic/unhashed rows)
     prompt_hash: Optional[str] = None
     status_code: int
     cache_hit: bool
     latency_ms: float
     est_tokens: int
+    # Populated only when status_code >= 400 or an upstream error occurred
     error_message: Optional[str] = None
     upstream_mode: str
+    # Unix epoch timestamp (seconds, float) used by the sliding-window rate limiter
     created_at: float
 
 
@@ -263,11 +283,16 @@ class MetricsResponse(BaseModel):
     """Aggregated observability KPIs returned by GET /api/metrics."""
 
     total_requests: int
+    # Percentage of requests served from cache (0.0 - 100.0)
     cache_hit_ratio_pct: float
     avg_latency_ms: float
+    # Count of logged requests with HTTP status >= 400
     error_count: int
+    # Sum of `est_tokens` across all cache hits (proxy for cost saved)
     est_tokens_saved: int
+    # Total upstream API calls avoided (equals total cache hits)
     est_api_calls_saved: int
+    # Newest request log entries, bounded by the `?limit=` query param (1..500)
     recent_logs: List[RequestLogEntry]
 
 

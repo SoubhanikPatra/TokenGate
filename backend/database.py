@@ -38,8 +38,10 @@ def get_db_path() -> Path:
     only at import time) so automated tests can safely redirect the database
     to a temporary file without modifying production data.
     """
+    # Resolve `TOKENGATE_DB_PATH` dynamically so tests/env overrides work without reloading.
     env_path = os.getenv("TOKENGATE_DB_PATH", "").strip()
     if not env_path:
+        # No override set -> use `<project_root>/data/tokengate.db`.
         return DEFAULT_DB_PATH
 
     path = Path(env_path)
@@ -99,12 +101,16 @@ def db_session() -> Generator[sqlite3.Connection, None, None]:
     """
     conn = get_connection()
     try:
+        # Hand the active connection to the `with db_session() as conn:` block
         yield conn
+        # Persist all changes automatically if the block exits without error
         conn.commit()
     except Exception:
+        # Revert partial writes on any error so the DB stays consistent
         conn.rollback()
         raise
     finally:
+        # Always close the connection to prevent leaked SQLite file handles
         conn.close()
 
 
@@ -118,6 +124,7 @@ def init_db() -> None:
     with db_session() as conn:
         # 1. Tenants table: stores each client app/team member using the gateway,
         #    their unique API key, their per-day quota, and a kill switch.
+        #    `is_active` uses INTEGER (1 = active, 0 = blocked) since SQLite has no bool type.
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS tenants (
@@ -133,6 +140,8 @@ def init_db() -> None:
 
         # 2. Prompt cache table: maps SHA-256(f"{tenant_id}:{model}:{prompt}") to the saved
         #    successful response text so identical prompts return instantly.
+        #    `prompt_hash` is the PK for O(1) lookups; `hit_count` tracks cache reuse.
+        #    Deleting a tenant cascades and clears its cached entries automatically.
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS prompt_cache (
@@ -149,7 +158,8 @@ def init_db() -> None:
         )
 
         # Lightweight migration for existing databases created before `tenant_id`
-        # was added to `prompt_cache`.
+        # was added to `prompt_cache`. Inspects column names via PRAGMA table_info
+        # and only runs ALTER TABLE if the column is missing.
         cache_columns = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(prompt_cache);").fetchall()
@@ -166,6 +176,7 @@ def init_db() -> None:
         #    AND the 86400-second (24-hour) sliding-window daily rate limiter.
         #    `created_at` is stored as a REAL Unix timestamp (seconds since epoch)
         #    so `WHERE created_at >= now - 86400` is simple, fast floating-point math.
+        #    `cache_hit` is 0/1 (SQLite boolean); `error_message` is NULL on HTTP 200.
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS request_logs (
@@ -184,7 +195,7 @@ def init_db() -> None:
             """
         )
 
-        # Index to speed up the sliding-window query:
+        # Composite index on (tenant_id, created_at) avoids full table scans during:
         # SELECT COUNT(*) FROM request_logs WHERE tenant_id = ? AND created_at >= ?
         conn.execute(
             """
@@ -201,6 +212,7 @@ def check_db_connection() -> bool:
     Returns True if SQLite responds to `SELECT 1`, False otherwise.
     """
     try:
+        # `SELECT 1` is the cheapest query to verify SQLite is open and responsive
         with db_session() as conn:
             conn.execute("SELECT 1;")
         return True

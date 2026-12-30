@@ -1,19 +1,29 @@
-# TokenGate Docker Compose configuration (Mode B: Dockerized 3-Tier Execution)
+# ==============================================================================
+# TokenGate Docker Compose Configuration (Mode B: Dockerized 3-Tier Execution)
+# Run with: docker compose up --build
+# ==============================================================================
 
 services:
+  # Tier 2 — FastAPI gateway backend (connects to Tier 3 SQLite DB via volume)
   backend:
     build:
+      # Build context is the repo root so Dockerfile.backend can copy requirements.txt & backend/
       context: .
       dockerfile: backend/Dockerfile.backend
     container_name: tokengate-backend
+    # Map host port 8000 -> container port 8000 (API docs at http://localhost:8000/docs)
     ports:
       - "8000:8000"
+    # Load secrets/config (e.g. GEMINI_API_KEY) from local .env file
     env_file:
       - .env
     environment:
+      # Explicit DB path inside the container, backed by the bind mount below
       - TOKENGATE_DB_PATH=/app/data/tokengate.db
     volumes:
+      # Persist the SQLite DB file on the host across container restarts/rebuilds
       - ./data:/app/data
+    # Verify FastAPI and SQLite are both ready before marking the container healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 10s
@@ -22,15 +32,19 @@ services:
     networks:
       - tokengate-net
 
+  # Tier 1 — Web frontend container (communicates with backend over Docker network)
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile.frontend
+    # Bind only to localhost:8080 on the host -> nginx port 80 inside the container
     ports:
       - "127.0.0.1:8080:80"
+    # Wait until the backend healthcheck passes before starting the frontend
     depends_on:
       backend:
         condition: service_healthy
+    # Confirm both the frontend root page and proxied /health endpoint respond
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null && wget -qO- http://127.0.0.1/health >/dev/null"]
       interval: 10s
@@ -39,6 +53,7 @@ services:
     networks:
       - tokengate-net
 
+# Isolated bridge network so containers can reach each other by service name
 networks:
   tokengate-net:
     driver: bridge

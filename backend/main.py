@@ -73,6 +73,7 @@ async def lifespan(_app: FastAPI):
     accepting the first HTTP request.
     """
     init_db()
+    # Control returns to FastAPI here while the server handles requests.
     yield
 
 
@@ -105,6 +106,7 @@ def _build_tenant_stats(tenant_row: sqlite3.Row, conn: sqlite3.Connection) -> Te
     """Compute live 24 hour daily usage and aggregate counters for one tenant."""
     window_start = time.time() - RATE_LIMIT_WINDOW_SECONDS
 
+    # Single query aggregates all tenant counters using conditional SUMs.
     stats = conn.execute(
         """
         SELECT
@@ -186,6 +188,7 @@ def create_tenant(payload: TenantCreate) -> TenantCreateResponse:
                 ),
             )
             tenant_id = cursor.lastrowid
+    # SQLite raises IntegrityError when `name` violates the UNIQUE constraint.
     except sqlite3.IntegrityError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -256,6 +259,7 @@ def update_tenant(tenant_id: int, payload: TenantUpdate) -> TenantStatsResponse:
                 detail=f"Tenant id={tenant_id} not found.",
             )
 
+        # Preserve any field omitted from the PATCH body (partial update).
         new_daily = payload.daily_limit if payload.daily_limit is not None else existing["daily_limit"]
         new_active = (
             (1 if payload.is_active else 0)
@@ -310,6 +314,7 @@ async def generate(
       5. Cache Safety Rule — cache ONLY HTTP 200 with non-empty text
       6. Observability Logging — record every outcome in `request_logs`
     """
+    # Record high-resolution start time to report accurate `latency_ms` on every path.
     start_time = time.perf_counter()
 
     # --- Step 1: Authentication & Kill Switch ---
@@ -320,6 +325,7 @@ async def generate(
             detail="Missing or invalid X-API-Key header.",
         )
 
+    # Kill switch: valid key, but admin disabled this tenant via PATCH is_active=False.
     if not tenant["is_active"]:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -328,6 +334,7 @@ async def generate(
 
     tenant_id = int(tenant["id"])
     daily_limit = int(tenant["daily_limit"])
+    # Scoped per tenant + model + prompt so cache entries never leak across tenants.
     prompt_hash = compute_prompt_hash(tenant_id, payload.model, payload.prompt)
 
     # --- Step 2: Per-Tenant Rate Limit Check (Sliding Window Log) ---
@@ -348,6 +355,7 @@ async def generate(
             error_message=err_msg,
             upstream_mode=payload.upstream_mode,
         )
+        # Return 429 with standard `Retry-After` header and `X-Cache: BYPASS`.
         return JSONResponse(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             headers={"Retry-After": str(retry_after), "X-Cache": "BYPASS"},
@@ -376,6 +384,7 @@ async def generate(
                 error_message=None,
                 upstream_mode=payload.upstream_mode,
             )
+            # Signal cache hit to clients/monitoring via the `X-Cache` response header.
             response.headers["X-Cache"] = "HIT"
             return GenerateResponse(
                 response_text=cached["response_text"],
@@ -441,6 +450,7 @@ async def generate(
         error_message=None,
         upstream_mode=payload.upstream_mode,
     )
+    # Signal cache miss — response was fetched fresh from the upstream provider.
     response.headers["X-Cache"] = "MISS"
     return GenerateResponse(
         response_text=response_text,
@@ -487,6 +497,8 @@ async def proxy_request(
 
     tenant_id = int(tenant["id"])
     daily_limit = int(tenant["daily_limit"])
+    # Serialize body deterministically (sort_keys=True for JSON objects) so
+    # logically identical payloads produce the same SHA-256 proxy cache key.
     body_str = (
         ""
         if payload.body is None
@@ -503,6 +515,7 @@ async def proxy_request(
         body_str,
         headers=payload.headers,
     )
+    # Only idempotent GET requests opted into caching may read/write prompt_cache.
     cacheable_request = payload.use_cache and payload.method == "GET"
 
     # --- Step 2: Per-Tenant Rate Limit Check ---
@@ -523,6 +536,7 @@ async def proxy_request(
             error_message=err_msg,
             upstream_mode="proxy",
         )
+        # Return 429 with standard `Retry-After` header and `X-Cache: BYPASS`.
         return JSONResponse(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             headers={"Retry-After": str(retry_after), "X-Cache": "BYPASS"},
@@ -591,6 +605,7 @@ async def proxy_request(
         error_message=err_msg,
         upstream_mode="proxy",
     )
+    # Report MISS when caching was eligible but missed; BYPASS when disabled or non-GET.
     response.headers["X-Cache"] = "MISS" if cacheable_request else "BYPASS"
     return ProxyResponse(
         status_code=status_code,
@@ -652,9 +667,11 @@ def get_metrics(limit: int = 50) -> MetricsResponse:
     Query parameter `limit` caps the number of recent log rows returned
     (clamped between 1 and 500 for safe UI rendering).
     """
+    # Clamp caller-supplied `limit` into [1, 500] to avoid unbounded DB reads.
     safe_limit = max(1, min(limit, 500))
 
     with db_session() as conn:
+        # Compute overall KPI aggregates across all recorded requests.
         agg = conn.execute(
             """
             SELECT
@@ -667,6 +684,7 @@ def get_metrics(limit: int = 50) -> MetricsResponse:
             """
         ).fetchone()
 
+        # Fetch newest logs joined with tenant name for human-readable display.
         log_rows = conn.execute(
             """
             SELECT
@@ -689,6 +707,7 @@ def get_metrics(limit: int = 50) -> MetricsResponse:
             (safe_limit,),
         ).fetchall()
 
+    # Convert SQLite rows into clean Python scalars, guarding against divide-by-zero.
     total_requests = int(agg["total_requests"]) if agg else 0
     cache_hits = int(agg["cache_hits"]) if agg else 0
     cache_hit_ratio_pct = round((cache_hits / total_requests) * 100.0, 2) if total_requests > 0 else 0.0
@@ -696,6 +715,7 @@ def get_metrics(limit: int = 50) -> MetricsResponse:
     error_count = int(agg["error_count"]) if agg else 0
     est_tokens_saved = int(agg["est_tokens_saved"]) if agg else 0
 
+    # Convert SQLite rows into Pydantic models; cache_hit is stored as 0/1 so cast to bool.
     recent_logs = [
         RequestLogEntry(
             id=row["id"],
