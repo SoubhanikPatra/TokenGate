@@ -15,14 +15,14 @@ from typing import Any, Dict, List
 
 from fastapi import APIRouter, HTTPException, status
 
-from backend.database import db_session
+from backend.db.database import db_session
 from backend.gateway import (
     RATE_LIMIT_WINDOW_SECONDS,
     generate_api_key,
     mask_api_key,
     utc_now_iso,
 )
-from backend.schemas import (
+from backend.db.schemas import (
     TenantCreate,
     TenantCreateResponse,
     TenantStatsResponse,

@@ -23,7 +23,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import httpx
 
-from backend.database import db_session
+from backend.db.database import db_session
 
 from dotenv import load_dotenv
 

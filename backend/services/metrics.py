@@ -8,8 +8,8 @@ metrics always reflect live traffic, cache hits, and errors.
 
 from fastapi import APIRouter
 
-from backend.database import db_session
-from backend.schemas import MetricsResponse, RequestLogEntry
+from backend.db.database import db_session
+from backend.db.schemas import MetricsResponse, RequestLogEntry
 
 router = APIRouter(prefix="/api/metrics", tags=["Observability"])
 

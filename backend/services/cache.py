@@ -12,8 +12,8 @@ from typing import Any, Dict, List
 
 from fastapi import APIRouter, HTTPException, status
 
-from backend.database import db_session
-from backend.schemas import CacheEntryResponse
+from backend.db.database import db_session
+from backend.db.schemas import CacheEntryResponse
 
 router = APIRouter(prefix="/api/cache", tags=["Cache"])
 

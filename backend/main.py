@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.database import init_db
+from backend.db.database import init_db
 from backend.services import cache, gateway, health, metrics, tenants
 
 # Load environment variables from `.env` (does not override existing Docker/OS env vars)

@@ -26,7 +26,7 @@ from typing import Generator
 # Resolve the project root directory (the parent folder of `backend/`).
 # Using Path(__file__) guarantees the default DB path works regardless of
 # which working directory you run `uvicorn` or `pytest` from.
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "tokengate.db"
 
 

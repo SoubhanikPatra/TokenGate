@@ -39,7 +39,7 @@ from backend.gateway import (
     log_request,
     save_cached_response,
 )
-from backend.schemas import (
+from backend.db.schemas import (
     GenerateRequest,
     GenerateResponse,
     ProxyRequest,

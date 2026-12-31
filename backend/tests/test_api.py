@@ -20,7 +20,7 @@ import socket
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.database import db_session, init_db
+from backend.db.database import db_session, init_db
 from backend.main import app
 
 
@@ -33,7 +33,7 @@ def isolated_db_path(tmp_path, monkeypatch):
     """
     Point TokenGate's database layer at a brand-new temp SQLite file for each test.
 
-    Because `backend.database.get_db_path()` reads `TOKENGATE_DB_PATH` dynamically
+    Because `backend.db.database.get_db_path()` reads `TOKENGATE_DB_PATH` dynamically
     on every call, monkeypatching the environment variable cleanly isolates
     every test without modifying any application code.
     """

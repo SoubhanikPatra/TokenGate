@@ -7,8 +7,8 @@ and load balancers to verify that both FastAPI and SQLite are healthy.
 
 from fastapi import APIRouter, HTTPException, status
 
-from backend.database import check_db_connection
-from backend.schemas import HealthResponse
+from backend.db.database import check_db_connection
+from backend.db.schemas import HealthResponse
 
 router = APIRouter(tags=["Health"])
 
