@@ -16,6 +16,7 @@ data/
 .git/
 .pytest_cache/
 tests/
+backend/tests/
 
 # Built separately by its own Dockerfile, or not needed inside the backend image
 frontend/
