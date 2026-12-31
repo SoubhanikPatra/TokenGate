@@ -20,11 +20,9 @@ import secrets
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
-
 import httpx
-
 from backend.db.database import db_session
-
+from backend.security import ValidatedProxyTarget
 from dotenv import load_dotenv
 
 load_dotenv()  # Reads .env into os.environ (does not override existing Docker/system env vars)
