@@ -1,9 +1,10 @@
 """
 TokenGate Automated Test Suite (tests/test_api.py).
 
-Covers all 14 test functions (TC-01 through TC-14; 15 parametrized test executions):
+Covers all 25 test functions (TC-01 through TC-26; 26 parametrized test executions):
     - Positive CRUD, caching, and persistence tests
-    - Negative validation, auth, kill-switch, rate-limiting, and error-caching tests
+    - Negative validation, auth, kill-switch, rate-limiting, error-caching,
+      admin-token auth, and SSRF protection tests
 
 Isolation strategy:
     Every test gets its own fresh, temporary SQLite database via pytest's
@@ -13,8 +14,6 @@ Isolation strategy:
 Run with:
     pytest -v
 """
-
-# NOTE: The suite has since grown to cover TC-01 through TC-20 (see sections below).
 import httpx
 import socket
 import pytest
@@ -313,12 +312,12 @@ def test_tc10_upstream_errors_logged_and_not_cached(
 
 
 # ==============================================================================
-# TC-11: Schema Auto-Initialization & Persistence Across Restarts
+# TC-21: Schema Auto-Initialization & Persistence Across Restarts
 # ==============================================================================
 
-def test_tc11_schema_auto_init_and_persistence(isolated_db_path):
+def test_tc21_schema_auto_init_and_persistence(isolated_db_path):
     """
-    TC-11 (Persistence): Schema initializes automatically on startup and data
+    TC-21 (Persistence): Schema initializes automatically on startup and data
     persists across closing and re-opening the app / fresh SQLite connections.
     """
     # Simulate first server boot
@@ -726,11 +725,11 @@ def test_tc20_metrics_limit_clamped(client: TestClient):
     assert len(high_resp.json()["recent_logs"]) == 500
 
 # ==============================================================================
-# Step 1 TDD: Admin Auth Tests (Expect FAIL before fix)
+# TC-22 & TC-23: Admin Authentication Tests
 # ==============================================================================
 
-def test_admin_routes_reject_missing_or_wrong_token(isolated_db_path, monkeypatch):
-    """All /api/* admin routes must return 401 without a valid X-Admin-Token."""
+def test_tc22_admin_routes_reject_missing_or_wrong_token(isolated_db_path, monkeypatch):
+    """TC-22 (Security): All /api/* admin routes must return 401 without a valid X-Admin-Token."""
     monkeypatch.setenv("TOKENGATE_ADMIN_TOKEN", "super-secret-admin-token")
 
     with TestClient(app) as unauth_client:
@@ -756,19 +755,19 @@ def test_admin_routes_reject_missing_or_wrong_token(isolated_db_path, monkeypatc
         assert unauth_client.get("/health").status_code == 200
 
 
-def test_admin_routes_fail_closed_when_env_not_set(client, monkeypatch):
-    """If TOKENGATE_ADMIN_TOKEN is missing/blank, admin routes must return 503."""
+def test_tc23_admin_routes_fail_closed_when_env_not_set(client, monkeypatch):
+    """TC-23 (Security): If TOKENGATE_ADMIN_TOKEN is missing/blank, admin routes must return 503."""
     monkeypatch.delenv("TOKENGATE_ADMIN_TOKEN", raising=False)
     resp = client.get("/api/tenants", headers={"X-Admin-Token": "anything"})
     assert resp.status_code == 503
 
 
 # ==============================================================================
-# Step 1 TDD: SSRF Protection Tests for /v1/proxy (Expect FAIL before fix)
+# TC-24 to TC-26: SSRF Protection Tests for /v1/proxy
 # ==============================================================================
 
-def test_proxy_blocks_ssrf_internal_and_metadata_urls(client, monkeypatch):
-    """POST /v1/proxy must block cloud metadata, localhost, private IPs, and non-HTTP schemes."""
+def test_tc24_proxy_blocks_ssrf_internal_and_metadata_urls(client, monkeypatch):
+    """TC-24 (Security): POST /v1/proxy must block cloud metadata, localhost, private IPs, and non-HTTP schemes."""
     monkeypatch.setenv("TOKENGATE_ADMIN_TOKEN", "super-secret-admin-token")
     admin_headers = {"X-Admin-Token": "super-secret-admin-token"}
 
@@ -803,8 +802,8 @@ def test_proxy_blocks_ssrf_internal_and_metadata_urls(client, monkeypatch):
         assert resp.status_code in (403, 422), f"Expected 403 or 422 for {bad_url}, got {resp.status_code}"
 
 
-def test_proxy_enforces_allowed_hosts_env(client, monkeypatch):
-    """When PROXY_ALLOWED_HOSTS is set, only listed hostnames are allowed."""
+def test_tc25_proxy_enforces_allowed_hosts_env(client, monkeypatch):
+    """TC-25 (Security): When PROXY_ALLOWED_HOSTS is set, only listed hostnames are allowed."""
     monkeypatch.setenv("TOKENGATE_ADMIN_TOKEN", "super-secret-admin-token")
     monkeypatch.setenv("PROXY_ALLOWED_HOSTS", "httpbin.org")
     admin_headers = {"X-Admin-Token": "super-secret-admin-token"}
@@ -829,8 +828,8 @@ def test_proxy_enforces_allowed_hosts_env(client, monkeypatch):
     assert resp.status_code == 403
 
 
-def test_proxy_blocks_hostname_resolving_to_private_ip(client, monkeypatch):
-    """A public-looking hostname that resolves via DNS to a private IP must be blocked."""
+def test_tc26_proxy_blocks_hostname_resolving_to_private_ip(client, monkeypatch):
+    """TC-26 (Security): A public-looking hostname that resolves via DNS to a private IP must be blocked."""
     monkeypatch.setenv("TOKENGATE_ADMIN_TOKEN", "super-secret-admin-token")
     monkeypatch.delenv("PROXY_ALLOWED_HOSTS", raising=False)
     admin_headers = {"X-Admin-Token": "super-secret-admin-token"}

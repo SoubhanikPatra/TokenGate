@@ -10,11 +10,12 @@ TokenGate uses a clean three-tier layout:
 
 * **Tier 1 — Frontend (`frontend/`):** React + Vite dashboard (served behind Nginx in Docker Compose).
 * **Tier 2 — Backend (`backend/`):** Modular FastAPI gateway & REST API.
-  * `backend/main.py` — Slim FastAPI entrypoint (lifespan `init_db()`, CORS middleware, OpenAPI metadata, mounts routers).
+  * `backend/main.py` — Slim FastAPI entrypoint (lifespan `init_db()`, CORS middleware, OpenAPI metadata, mounts routers with admin auth dependencies).
   * `backend/services/` — HTTP/route layer using FastAPI `APIRouter` modules (`health.py`, `tenants.py`, `gateway.py`, `cache.py`, `metrics.py`).
   * `backend/gateway.py` — Pure-Python core engine layer (API key auth, 24h sliding-window rate limiter, tenant-scoped SHA-256 caching, bounded retries with exponential backoff, mock modes, and request logging).
-  * `backend/database.py` — SQLite WAL-mode connection manager, PRAGMAs, schema & index auto-initialization.
-  * `backend/schemas.py` — Pydantic v2 request/response validation contracts.
+  * `backend/security.py` — Security guardrails (`require_admin_token` for `/api/*` admin routes and SSRF protection / DNS public-IP validation for `POST /v1/proxy`).
+  * `backend/db/database.py` — SQLite WAL-mode connection manager, PRAGMAs, schema & index auto-initialization.
+  * `backend/db/schemas.py` — Pydantic v2 request/response validation contracts.
 * **Tier 3 — Database (`data/tokengate.db`):** Persistent local SQLite database running in WAL mode.
 
 Every request to `/v1/generate` or `/v1/proxy` follows the same 6-step gateway pipeline:
@@ -36,7 +37,9 @@ Auth (401/403) → 24h Rate Limit (429 + Retry-After) → Per-Tenant SHA-256 Cac
 * **Per-Tenant API Keys & Kill Switch:** Auto-generates `tg_...` keys (shown once on creation, masked everywhere else), enforces `401` on invalid/deleted keys and `403` on paused tenants.
 * **24-Hour Sliding Window Rate Limiting:** Enforces per-tenant `daily_limit` over a rolling `86400s` window with `429 Too Many Requests` and accurate `Retry-After` headers. Both cache hits and upstream errors count toward usage.
 * **Per-Tenant SHA-256 Caching:** Caches successful `200 OK` LLM responses (`X-Cache: MISS` → `HIT`) and cacheable `GET 200` proxy responses with header-aware hashing. Errors and non-GET requests are never cached.
-* **Universal HTTP Proxy (`POST /v1/proxy`):** Forwards arbitrary HTTP methods, headers, and bodies through the same auth, rate-limiting, caching, retry, and observability pipeline.
+* **Universal HTTP Proxy (`POST /v1/proxy`):** Forwards arbitrary HTTP methods, headers, and bodies through the same auth, rate-limiting, caching, retry, and observability pipeline, guarded by SSRF validation.
+* **Admin Token Auth (`X-Admin-Token`):** Protects `/api/tenants`, `/api/cache`, and `/api/metrics` using constant-time comparison against `TOKENGATE_ADMIN_TOKEN`. Fails closed with `503 Service Unavailable` when unconfigured; `/health` remains public.
+* **SSRF Protection:** Restricts `/v1/proxy` schemes to `http`/`https`, enforces optional `PROXY_ALLOWED_HOSTS` allowlists, resolves DNS, blocks private/loopback/link-local/metadata IPs, and pins the resolved public IP.
 * **Bounded Retries & Mock Modes:** Exponential backoff for transient `429`/`5xx`/timeouts, plus built-in `mock_normal`, `mock_429`, and `mock_500` modes for safe demos without burning Gemini quota.
 * **Observability Dashboard:** React + Vite + Nginx dashboard covering Tenant CRUD, Playground & Noisy Neighbor Load Test, HTTP Proxy presets, Metrics, and Cache management.
 
@@ -47,24 +50,36 @@ Auth (401/403) → 24h Rate Limit (429 + Retry-After) → Per-Tenant SHA-256 Cac
 ├── backend/
 │   ├── __init__.py
 │   ├── main.py              # Slim FastAPI entrypoint (lifespan init_db, CORS, mounts routers)
+│   ├── gateway.py           # Pure-Python core engine (auth, limiter, cache, retries, logging)
+│   ├── security.py          # Admin token auth (X-Admin-Token) & SSRF protection (/v1/proxy)
+│   ├── db/                  # Database & contract layer
+│   │   ├── __init__.py
+│   │   ├── database.py      # SQLite WAL mode, PRAGMAs, schema & indexes
+│   │   └── schemas.py       # Pydantic v2 request/response contracts
 │   ├── services/            # APIRouter HTTP/route layer
 │   │   ├── __init__.py
-│   │   ├── health.py        # GET /health
-│   │   ├── tenants.py       # /api/tenants CRUD
-│   │   ├── gateway.py       # POST /v1/generate & POST /v1/proxy
-│   │   ├── cache.py         # /api/cache inspect, flush & delete
-│   │   └── metrics.py       # GET /api/metrics KPIs & recent logs
-│   ├── gateway.py           # Pure-Python core engine (auth, limiter, cache, retries, logging)
-│   ├── database.py          # SQLite WAL mode, PRAGMAs, schema & indexes
-│   ├── schemas.py           # Pydantic v2 request/response contracts
+│   │   ├── health.py        # GET /health (public)
+│   │   ├── tenants.py       # /api/tenants CRUD (admin)
+│   │   ├── gateway.py       # POST /v1/generate & POST /v1/proxy (tenant X-API-Key)
+│   │   ├── cache.py         # /api/cache inspect, flush & delete (admin)
+│   │   └── metrics.py       # GET /api/metrics KPIs & recent logs (admin)
 │   ├── tests/
-│   │   ├── test_api.py      # Automated pytest suite (isolated temp SQLite DB)
-│   │   └── TEST_CASES.md    # Test case documentation (TC-01 through TC-21)
+│   │   ├── test_api.py      # Automated pytest suite (TC-01 through TC-26, isolated temp SQLite DB)
+│   │   └── TEST_CASES.md    # Test case documentation
 │   ├── Dockerfile.backend   # python:3.12-slim backend container (port 8000)
 │   └── .dockerignore
 ├── frontend/
 │   ├── src/                 # React application source
-│   ├── public/              # Static assets
+│   │   ├── pages/           # Dashboard, Tenants, Playground, ProxyFields, LoadTest, Logs, Cache
+│   │   ├── api.js           # Backend API client
+│   │   ├── Settings.jsx     # Connection & auth settings
+│   │   ├── ui.jsx           # Shared UI components
+│   │   ├── Wave.jsx         # Background/visual component
+│   │   ├── demo.js          # Demo helpers
+│   │   ├── workspace.js     # Workspace state helpers
+│   │   ├── style.css
+│   │   └── main.jsx
+│   ├── public/              # Static assets (gate.svg)
 │   ├── index.html
 │   ├── package.json
 │   ├── vite.config.js       # Dev server & proxy config (port 5173 -> 8000)
@@ -108,6 +123,8 @@ Auth (401/403) → 24h Rate Limit (429 + Retry-After) → Per-Tenant SHA-256 Cac
    | :--- | :--- | :--- |
    | `GEMINI_API_KEY` | *(blank)* | Optional Google Gemini key (only needed for `upstream_mode: "live_gemini"`). |
    | `TOKENGATE_DB_PATH` | `data/tokengate.db` | SQLite file path (overridden to `/app/data/tokengate.db` in Compose and temp files in tests). |
+   | `TOKENGATE_ADMIN_TOKEN` | *(required for `/api/*`)* | Secret token checked via `X-Admin-Token` on `/api/tenants`, `/api/cache`, and `/api/metrics`. Returns `503` if unset. |
+   | `PROXY_ALLOWED_HOSTS` | *(blank — any public IP)* | Optional comma-separated hostname allowlist for `POST /v1/proxy` (SSRF guardrail). |
    | `UPSTREAM_TIMEOUT_SECONDS` | `60.0` | Timeout applied to upstream LLM/proxy calls. |
 
 ## Mode A: Direct Local Execution (No Docker)
@@ -198,17 +215,17 @@ Full specification: [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md).
 | Group | Method & Path | Auth | Description |
 | :--- | :--- | :--- | :--- |
 | **Health** | `GET /health` | None | Server & SQLite readiness probe |
-| **Tenants** | `POST /api/tenants` | None | Create tenant & return one-time `tg_...` key |
-| **Tenants** | `GET /api/tenants` | None | List tenants with masked keys & 24h usage |
-| **Tenants** | `GET /api/tenants/{id}` | None | Get single tenant details & stats |
-| **Tenants** | `PATCH /api/tenants/{id}` | None | Update `daily_limit` and/or `is_active` |
-| **Tenants** | `DELETE /api/tenants/{id}` | None | Delete tenant (cascades logs & cache) |
+| **Tenants** | `POST /api/tenants` | `X-Admin-Token` | Create tenant & return one-time `tg_...` key |
+| **Tenants** | `GET /api/tenants` | `X-Admin-Token` | List tenants with masked keys & 24h usage |
+| **Tenants** | `GET /api/tenants/{id}` | `X-Admin-Token` | Get single tenant details & stats |
+| **Tenants** | `PATCH /api/tenants/{id}` | `X-Admin-Token` | Update `daily_limit` and/or `is_active` |
+| **Tenants** | `DELETE /api/tenants/{id}` | `X-Admin-Token` | Delete tenant (cascades logs & cache) |
 | **Gateway** | `POST /v1/generate` | `X-API-Key` | LLM proxy (`mock_normal`, `live_gemini`, `mock_429`, `mock_500`) |
-| **Gateway** | `POST /v1/proxy` | `X-API-Key` | Generic HTTP proxy (caches `GET 200` only when `use_cache: true`) |
-| **Cache** | `GET /api/cache` | None | List cached SHA-256 entries & hit counts |
-| **Cache** | `DELETE /api/cache` | None | Flush the entire cache |
-| **Cache** | `DELETE /api/cache/{prompt_hash}` | None | Delete a single cache entry |
-| **Observability** | `GET /api/metrics?limit=50` | None | Aggregate KPIs & recent logs (`limit` clamped 1–500) |
+| **Gateway** | `POST /v1/proxy` | `X-API-Key` | Generic HTTP proxy (SSRF-guarded; caches `GET 200` only when `use_cache: true`) |
+| **Cache** | `GET /api/cache` | `X-Admin-Token` | List cached SHA-256 entries & hit counts |
+| **Cache** | `DELETE /api/cache` | `X-Admin-Token` | Flush the entire cache |
+| **Cache** | `DELETE /api/cache/{prompt_hash}` | `X-Admin-Token` | Delete a single cache entry |
+| **Observability** | `GET /api/metrics?limit=50` | `X-Admin-Token` | Aggregate KPIs & recent logs (`limit` clamped 1–500) |
 
 **Health check:**
 
@@ -221,6 +238,7 @@ curl -s http://localhost:8000/health
 ```bash
 curl -s -X POST http://localhost:8000/api/tenants \
   -H "Content-Type: application/json" \
+  -H "X-Admin-Token: <YOUR_ADMIN_TOKEN>" \
   -d '{
     "name": "team-alpha",
     "daily_limit": 5,
@@ -262,7 +280,8 @@ curl -i -X POST http://localhost:8000/v1/proxy \
 **4. Fetch observability metrics:**
 
 ```bash
-curl -s http://localhost:8000/api/metrics
+curl -s http://localhost:8000/api/metrics \
+  -H "X-Admin-Token: <YOUR_ADMIN_TOKEN>"
 ```
 
 ## Test Evidence
@@ -277,7 +296,7 @@ python -m pytest backend/tests -v
 
 *(Or `python -m pytest -v` from the project root.)*
 
-**Verified Result:** **`21 passed`** (20 functions, 21 runs; Python 3.14.4, pytest 9.2.0)
+**Suite Size:** **`26` test cases** (25 test functions, 26 parametrized executions; Python 3.14.4, pytest 9.2.0)
 
 ![Test Case Status](docs/Test_case_status.png)
 
@@ -303,11 +322,18 @@ python -m pytest backend/tests -v
 | **Quota Policy** | **TC-18** | `test_tc18_cache_hits_count_toward_daily_limit` — cache hits count toward `daily_limit` (`MISS` → `HIT` → `429`) | Policy | PASSED |
 | **Quota Policy** | **TC-19** | `test_tc19_upstream_500_counts_toward_daily_limit` — upstream `500`s count toward `daily_limit` (`500` → `429`) | Policy | PASSED |
 | **Observability** | **TC-20** | `test_tc20_metrics_limit_clamped` — `/api/metrics` clamps `?limit=0` → `1` and `?limit=9999` → `500` | Bounds | PASSED |
-| **Persistence** | **TC-21** | `test_tc11_schema_auto_init_and_persistence` — auto-inits tables and persists across reconnects | Positive | PASSED |
+| **Persistence** | **TC-21** | `test_tc21_schema_auto_init_and_persistence` — auto-inits tables and persists across reconnects | Positive | PASSED |
+| **Admin Auth** | **TC-22** | `test_tc22_admin_routes_reject_missing_or_wrong_token` — `/api/*` admin routes return `401` without valid `X-Admin-Token`; `/health` stays public | Security | PASSED |
+| **Admin Auth** | **TC-23** | `test_tc23_admin_routes_fail_closed_when_env_not_set` — returns `503` when `TOKENGATE_ADMIN_TOKEN` is unset | Security | PASSED |
+| **SSRF Protection** | **TC-24** | `test_tc24_proxy_blocks_ssrf_internal_and_metadata_urls` — blocks metadata, localhost, private IPs, and non-HTTP schemes (`403`/`422`) | Security | PASSED |
+| **SSRF Protection** | **TC-25** | `test_tc25_proxy_enforces_allowed_hosts_env` — enforces `PROXY_ALLOWED_HOSTS` allowlist (`403` otherwise) | Security | PASSED |
+| **SSRF Protection** | **TC-26** | `test_tc26_proxy_blocks_hostname_resolving_to_private_ip` — blocks DNS hostnames resolving to private IPs (`403`) | Security | PASSED |
+
+> **Note:** TC-13, TC-14, and TC-15 call `validate_proxy_url()` against `https://example.com`, which requires DNS resolution when running the test suite.
 
 ## Individual Contributions
 
 | Team Member | Role | Key Contributions |
 | :--- | :--- | :--- |
-| **Soubhanik Patra** | Architect, Backend & DevOps | Designed the 3-tier TokenGate architecture; built FastAPI REST API (`backend/main.py`, refactored `backend/services/` route modules, pure-Python `backend/gateway.py` engine), SQLite WAL schema (`backend/database.py`), Pydantic contracts (`backend/schemas.py`), per-tenant SHA-256 cache, 24h sliding-window rate limiter, `/v1/generate` & `/v1/proxy`, and retry/mock engine; wrote `backend/tests/test_api.py` (21/21 passing) and `backend/tests/TEST_CASES.md`; containerized backend (`backend/Dockerfile.backend`, `backend/.dockerignore`, `docker-compose.yml`). |
+| **Soubhanik Patra** | Architect, Backend & DevOps | Designed the 3-tier TokenGate architecture; built FastAPI REST API (`backend/main.py`, refactored `backend/services/` route modules, pure-Python `backend/gateway.py` engine), security guardrails (`backend/security.py`), SQLite WAL schema (`backend/db/database.py`), Pydantic contracts (`backend/db/schemas.py`), per-tenant SHA-256 cache, 24h sliding-window rate limiter, `/v1/generate` & `/v1/proxy`, and retry/mock engine; wrote `backend/tests/test_api.py` (26 test cases) and `backend/tests/TEST_CASES.md`; containerized backend (`backend/Dockerfile.backend`, `backend/.dockerignore`, `docker-compose.yml`). |
 | **Abhinav Kumar** | Frontend Engineer | Built the React + Vite dashboard, connected it to FastAPI, and added the Nginx frontend container to Compose. |

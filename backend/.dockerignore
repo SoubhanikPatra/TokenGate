@@ -3,6 +3,7 @@
 
 # Python virtual environment and bytecode caches
 .venv/
+backend/.venv/
 __pycache__/
 *.pyc
 
