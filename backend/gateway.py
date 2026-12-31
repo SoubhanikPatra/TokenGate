@@ -1,7 +1,7 @@
 """
 TokenGate Gateway Engine (backend/gateway.py).
 
-Core building blocks called by FastAPI routes in `backend/main.py`:
+Core building blocks called by the FastAPI route modules in `backend/services/`:
     1. API key generation (`tg_<random>`) and masking (`tg_a1b2...9x`).
     2. Tenant authentication & kill-switch enforcement (401 / 403).
     3. Per-tenant 86400-second Sliding Window Log daily rate limiter (429 + Retry-After).

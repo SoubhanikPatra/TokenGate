@@ -6,6 +6,23 @@ When multiple applications, scripts, or team members share a single rate-limited
 
 ## Architecture
 
+TokenGate uses a clean three-tier layout:
+
+* **Tier 1 — Frontend (`frontend/`):** React + Vite dashboard (served behind Nginx in Docker Compose).
+* **Tier 2 — Backend (`backend/`):** Modular FastAPI gateway & REST API.
+  * `backend/main.py` — Slim FastAPI entrypoint (lifespan `init_db()`, CORS middleware, OpenAPI metadata, mounts routers).
+  * `backend/services/` — HTTP/route layer using FastAPI `APIRouter` modules (`health.py`, `tenants.py`, `gateway.py`, `cache.py`, `metrics.py`).
+  * `backend/gateway.py` — Pure-Python core engine layer (API key auth, 24h sliding-window rate limiter, tenant-scoped SHA-256 caching, bounded retries with exponential backoff, mock modes, and request logging).
+  * `backend/database.py` — SQLite WAL-mode connection manager, PRAGMAs, schema & index auto-initialization.
+  * `backend/schemas.py` — Pydantic v2 request/response validation contracts.
+* **Tier 3 — Database (`data/tokengate.db`):** Persistent local SQLite database running in WAL mode.
+
+Every request to `/v1/generate` or `/v1/proxy` follows the same 6-step gateway pipeline:
+
+```text
+Auth (401/403) → 24h Rate Limit (429 + Retry-After) → Per-Tenant SHA-256 Cache (HIT)
+  → Upstream Call with Bounded Retries → Safe Cache Save (200 non-empty only) → SQLite Logging
+```
 
 * **Interactive OpenAPI / Swagger UI:** `http://localhost:8000/docs`
 * **ReDoc:** `http://localhost:8000/redoc`
@@ -21,24 +38,40 @@ When multiple applications, scripts, or team members share a single rate-limited
 * **Per-Tenant SHA-256 Caching:** Caches successful `200 OK` LLM responses (`X-Cache: MISS` → `HIT`) and cacheable `GET 200` proxy responses with header-aware hashing. Errors and non-GET requests are never cached.
 * **Universal HTTP Proxy (`POST /v1/proxy`):** Forwards arbitrary HTTP methods, headers, and bodies through the same auth, rate-limiting, caching, retry, and observability pipeline.
 * **Bounded Retries & Mock Modes:** Exponential backoff for transient `429`/`5xx`/timeouts, plus built-in `mock_normal`, `mock_429`, and `mock_500` modes for safe demos without burning Gemini quota.
-* **Observability Dashboard:** React + Vite primary UI (with API & Demo workspaces) plus an optional dark-mode Streamlit console (`ui/app.py`) covering Tenant CRUD, Playground & Noisy Neighbor Load Test, HTTP Proxy presets, Metrics, and Cache management.
+* **Observability Dashboard:** React + Vite + Nginx dashboard covering Tenant CRUD, Playground & Noisy Neighbor Load Test, HTTP Proxy presets, Metrics, and Cache management.
 
-## Project Layout
+## Repository Structure
 
 ```text
 .
 ├── backend/
 │   ├── __init__.py
-│   ├── main.py              # FastAPI app, routes, CORS, lifespan init_db()
-│   ├── database.py          # SQLite connection, WAL mode, schema auto-init
-│   ├── schemas.py           # Pydantic v2 request/response models
-│   ├── gateway.py           # Auth, 24h sliding-window limiter, SHA-256 cache, retry/mock engine
-│   └── Dockerfile.backend   # python:3.12-slim backend container (port 8000)
-├── frontend/                # Primary React + Vite dashboard, Dockerfile.frontend & nginx.conf
+│   ├── main.py              # Slim FastAPI entrypoint (lifespan init_db, CORS, mounts routers)
+│   ├── services/            # APIRouter HTTP/route layer
+│   │   ├── __init__.py
+│   │   ├── health.py        # GET /health
+│   │   ├── tenants.py       # /api/tenants CRUD
+│   │   ├── gateway.py       # POST /v1/generate & POST /v1/proxy
+│   │   ├── cache.py         # /api/cache inspect, flush & delete
+│   │   └── metrics.py       # GET /api/metrics KPIs & recent logs
+│   ├── gateway.py           # Pure-Python core engine (auth, limiter, cache, retries, logging)
+│   ├── database.py          # SQLite WAL mode, PRAGMAs, schema & indexes
+│   ├── schemas.py           # Pydantic v2 request/response contracts
+│   ├── tests/
+│   │   ├── test_api.py      # Automated pytest suite (isolated temp SQLite DB)
+│   │   └── TEST_CASES.md    # Test case documentation (TC-01 through TC-21)
+│   ├── Dockerfile.backend   # python:3.12-slim backend container (port 8000)
+│   └── .dockerignore
+├── frontend/
+│   ├── src/                 # React application source
+│   ├── public/              # Static assets
+│   ├── index.html
+│   ├── package.json
+│   ├── vite.config.js       # Dev server & proxy config (port 5173 -> 8000)
+│   ├── nginx.conf           # Production static serving & reverse proxy
+│   ├── Dockerfile.frontend  # Frontend build + Nginx container
+│   ├── .dockerignore
 │   └── README.md            # React frontend usage & local development guide
-├── tests/
-│   ├── test_api.py          # Automated pytest suite (isolated temp SQLite DB)
-│   └── TEST_CASES.md        # Test case documentation (TC-01 through TC-21)
 ├── docs/
 │   ├── API_CONTRACT.md
 │   ├── FRONTEND_INTEGRATION.md
@@ -49,7 +82,6 @@ When multiple applications, scripts, or team members share a single rate-limited
 ├── data/                    # Auto-created SQLite volume (gitignored)
 ├── .env.example             # Safe environment template (no secrets committed)
 ├── .gitignore
-├── .dockerignore
 ├── requirements.txt
 ├── docker-compose.yml       # Orchestrated containers + tokengate-net + ./data volume
 └── README.md
@@ -75,13 +107,18 @@ When multiple applications, scripts, or team members share a single rate-limited
    | Variable | Default | Purpose |
    | :--- | :--- | :--- |
    | `GEMINI_API_KEY` | *(blank)* | Optional Google Gemini key (only needed for `upstream_mode: "live_gemini"`). |
-   | `API_BASE_URL` | `http://localhost:8000` | FastAPI URL used by the Streamlit console (`http://backend:8000` in Compose). |
    | `TOKENGATE_DB_PATH` | `data/tokengate.db` | SQLite file path (overridden to `/app/data/tokengate.db` in Compose and temp files in tests). |
    | `UPSTREAM_TIMEOUT_SECONDS` | `60.0` | Timeout applied to upstream LLM/proxy calls. |
 
 ## Mode A: Direct Local Execution (No Docker)
 
 Run the backend, database, and frontend directly on your local machine (WSL 2 / Linux / Windows).
+
+> **Note when switching back from Docker:** Because containers may create files in `./data/` owned by `root`, run the following first if you previously ran Mode B:
+>
+> ```bash
+> docker compose down && sudo chown -R $USER:$USER ./data/
+> ```
 
 ### 1. Start the Backend (FastAPI + SQLite)
 
@@ -101,23 +138,22 @@ uvicorn backend.main:app --reload --port 8000
 
 In **Terminal 2**:
 
-* **React + Vite Frontend (primary, Node.js 22):**
+```bash
+cd frontend
+npm install
+npm run dev
+```
 
-  ```bash
-  cd frontend
-  npm ci
-  npm run dev
-  ```
-
-  Open `http://localhost:5173`. Vite proxies gateway requests to `http://127.0.0.1:8000` (override with `GATEWAY_URL`).
+Open `http://localhost:5173`. Vite proxies gateway requests to `http://127.0.0.1:8000` (configured in `frontend/vite.config.js`; override with `GATEWAY_URL`).
 
 ## Mode B: Dockerized Execution
 
 Run TokenGate in containers orchestrated by Docker Compose on a shared bridge network (`tokengate-net`), with `./data:/app/data` bind-mounted so SQLite persists across restarts.
 
 Active services in [`docker-compose.yml`](docker-compose.yml):
-* **`backend`** (`tokengate-backend`, port `8000`) — FastAPI gateway + SQLite volume.
-* **`frontend`** (port `127.0.0.1:8080:80`) — React + Nginx dashboard (waits for `backend` healthcheck).
+
+* **`backend`** (`tokengate-backend`, built from `backend/Dockerfile.backend`, port `8000:8000`, `TOKENGATE_DB_PATH=/app/data/tokengate.db`) — FastAPI gateway + `./data:/app/data` SQLite volume.
+* **`frontend`** (built from `frontend/Dockerfile.frontend`, port `127.0.0.1:8080:80`) — React + Nginx dashboard (waits until `backend` healthcheck is healthy).
 
 ### 1. Build and Start Containers
 
@@ -133,9 +169,9 @@ See the [frontend guide](frontend/README.md) for Gemini setup and the [integrati
 ### 2. Verify & Inspect
 
 ```bash
-docker compose ps                              # Check service health
-docker compose logs -f backend                 # Inspect live backend logs
+docker ps                                      # Check running containers & health
 docker network inspect tokengate_tokengate-net # Verify isolated bridge network
+docker compose logs --tail=20 backend          # Inspect recent backend logs
 ```
 
 ### 3. Verify Persistence Across Restarts
@@ -206,7 +242,7 @@ curl -i -X POST http://localhost:8000/v1/generate \
   }'
 ```
 
-*(Send twice to see `X-Cache: MISS` → `X-Cache: HIT`.)*
+*(Send twice to see `X-Cache: MISS` → `X-Cache: HIT`. Exceeding `daily_limit` returns HTTP `429` with a `Retry-After` header.)*
 
 **3. Forward any external API via `/v1/proxy`:**
 
@@ -231,13 +267,15 @@ curl -s http://localhost:8000/api/metrics
 
 ## Test Evidence
 
-Automated test suite implemented in `tests/test_api.py` using `pytest` and FastAPI `TestClient` against an isolated temporary SQLite database. Full details are documented in [`tests/TEST_CASES.md`](tests/TEST_CASES.md).
+Automated test suite implemented in [`backend/tests/test_api.py`](backend/tests/test_api.py) using `pytest` and FastAPI `TestClient` against an isolated temporary SQLite database. Full details are documented in [`backend/tests/TEST_CASES.md`](backend/tests/TEST_CASES.md).
 
 **Run command:**
 
 ```bash
-python -m pytest -v
+python -m pytest backend/tests -v
 ```
+
+*(Or `python -m pytest -v` from the project root.)*
 
 **Verified Result:** **`21 passed`** (20 functions, 21 runs; Python 3.14.4, pytest 9.2.0)
 
@@ -271,5 +309,5 @@ python -m pytest -v
 
 | Team Member | Role | Key Contributions |
 | :--- | :--- | :--- |
-| **Soubhanik Patra** | Architect, Backend & DevOps | Designed the 3-tier TokenGate architecture; built FastAPI REST API (`backend/`), SQLite WAL schema, per-tenant SHA-256 cache, 24h sliding-window rate limiter, `/v1/generate` & `/v1/proxy`, retry/mock engine; wrote `tests/test_api.py` (21/21 passing) and `tests/TEST_CASES.md`; containerized backend (`backend/Dockerfile.backend`, `docker-compose.yml`, `.dockerignore`); built and styled the dark-mode Streamlit console (`ui/`, `.streamlit/`). |
+| **Soubhanik Patra** | Architect, Backend & DevOps | Designed the 3-tier TokenGate architecture; built FastAPI REST API (`backend/main.py`, refactored `backend/services/` route modules, pure-Python `backend/gateway.py` engine), SQLite WAL schema (`backend/database.py`), Pydantic contracts (`backend/schemas.py`), per-tenant SHA-256 cache, 24h sliding-window rate limiter, `/v1/generate` & `/v1/proxy`, and retry/mock engine; wrote `backend/tests/test_api.py` (21/21 passing) and `backend/tests/TEST_CASES.md`; containerized backend (`backend/Dockerfile.backend`, `backend/.dockerignore`, `docker-compose.yml`). |
 | **Abhinav Kumar** | Frontend Engineer | Built the React + Vite dashboard, connected it to FastAPI, and added the Nginx frontend container to Compose. |

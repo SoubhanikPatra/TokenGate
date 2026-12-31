@@ -1,9 +1,10 @@
 # TokenGate — Test Cases & Verification Plan
 
-Automated test suite implemented in `tests/test_api.py` using `pytest` and FastAPI `TestClient` with an isolated temporary SQLite database.
+Automated test suite implemented in `backend/tests/test_api.py` using `pytest` and FastAPI `TestClient` against an isolated temporary SQLite database. It exercises the refactored backend stack (`backend/main.py`, `backend/services/`, `backend/gateway.py`, `backend/database.py`, and `backend/schemas.py`).
 
-**Run command:**
-`python -m pytest -v`
+**Run commands:**
+- `python -m pytest backend/tests -v`
+- `python -m pytest -v` *(discovers `backend/tests/test_api.py` automatically)*
 
 **Target:** 20 functions, 21 runs passed — **`21 passed in 5.67s`** (Python 3.14.4, pytest 9.2.0) (RedDust Engineering Hackathon #1 — Test Evidence)
 
