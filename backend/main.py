@@ -13,8 +13,10 @@ Interactive OpenAPI / Swagger docs:
 
 from contextlib import asynccontextmanager
 
+from backend.security import require_admin_token
+
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.database import init_db
@@ -74,14 +76,14 @@ app.add_middleware(
 # Service Routers
 # ==============================================================================
 
-# Mount each feature router from `backend/services/` to keep `main.py` minimal:
-#   - health:  GET  /health          (readiness probe for Docker/load balancers)
-#   - tenants: CRUD /api/tenants     (tenant registration, quotas, kill switch)
-#   - gateway: POST /v1/generate     (LLM proxy) & POST /v1/proxy (generic HTTP proxy)
-#   - cache:   GET/DELETE /api/cache (inspect, flush, or delete cached entries)
-#   - metrics: GET  /api/metrics     (aggregated KPIs + recent request logs)
+# Public health probe (no auth)
 app.include_router(health.router)
-app.include_router(tenants.router)
+
+# Tenant-authenticated gateway routes (X-API-Key)
 app.include_router(gateway.router)
-app.include_router(cache.router)
-app.include_router(metrics.router)
+
+# Admin-protected routes (X-Admin-Token)
+admin_deps = [Depends(require_admin_token)]
+app.include_router(tenants.router, dependencies=admin_deps)
+app.include_router(cache.router, dependencies=admin_deps)
+app.include_router(metrics.router, dependencies=admin_deps)

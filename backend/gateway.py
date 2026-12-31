@@ -520,6 +520,7 @@ async def forward_proxy_with_retry(
     url: str,
     headers: Optional[Dict[str, str]] = None,
     body: Optional[Any] = None,
+    target: Optional[ValidatedProxyTarget] = None
 ) -> Tuple[int, str, int, Optional[str]]:
     """
     Forward a generic HTTP request with bounded retries and exponential backoff.

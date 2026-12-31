@@ -16,6 +16,7 @@ Run with:
 
 # NOTE: The suite has since grown to cover TC-01 through TC-20 (see sections below).
 import httpx
+import socket
 import pytest
 from fastapi.testclient import TestClient
 
@@ -36,6 +37,7 @@ def isolated_db_path(tmp_path, monkeypatch):
     on every call, monkeypatching the environment variable cleanly isolates
     every test without modifying any application code.
     """
+    monkeypatch.setenv("TOKENGATE_ADMIN_TOKEN", "test-admin-secret")
     db_file = tmp_path / "test_tokengate.db"
     monkeypatch.setenv("TOKENGATE_DB_PATH", str(db_file))
     return db_file
@@ -49,7 +51,7 @@ def client(isolated_db_path):
     Using `with TestClient(app) as c:` ensures `init_db()` runs automatically
     before each test, mirroring real server startup behavior.
     """
-    with TestClient(app) as test_client:
+    with TestClient(app, headers={"X-Admin-Token": "test-admin-secret"}) as test_client:
         yield test_client
 
 
@@ -320,7 +322,7 @@ def test_tc11_schema_auto_init_and_persistence(isolated_db_path):
     persists across closing and re-opening the app / fresh SQLite connections.
     """
     # Simulate first server boot
-    with TestClient(app) as client1:
+    with TestClient(app, headers={"X-Admin-Token": "test-admin-secret"}) as client1:
         health = client1.get("/health")
         assert health.status_code == 200
         assert health.json() == {"status": "ok", "database": "connected"}
@@ -341,7 +343,7 @@ def test_tc11_schema_auto_init_and_persistence(isolated_db_path):
         assert journal_mode.lower() == "wal"
 
     # Simulate a brand-new server restart connected to the same DB file
-    with TestClient(app) as client2:
+    with TestClient(app, headers={"X-Admin-Token": "test-admin-secret"}) as client2:
         tenants = client2.get("/api/tenants").json()
         assert len(tenants) == 1
         assert tenants[0]["name"] == "persistent-team"
@@ -722,3 +724,137 @@ def test_tc20_metrics_limit_clamped(client: TestClient):
     high_resp = client.get("/api/metrics?limit=9999")
     assert high_resp.status_code == 200
     assert len(high_resp.json()["recent_logs"]) == 500
+
+# ==============================================================================
+# Step 1 TDD: Admin Auth Tests (Expect FAIL before fix)
+# ==============================================================================
+
+def test_admin_routes_reject_missing_or_wrong_token(isolated_db_path, monkeypatch):
+    """All /api/* admin routes must return 401 without a valid X-Admin-Token."""
+    monkeypatch.setenv("TOKENGATE_ADMIN_TOKEN", "super-secret-admin-token")
+
+    with TestClient(app) as unauth_client:
+        # 1. Missing header -> 401
+        assert unauth_client.get("/api/tenants").status_code == 401
+        assert unauth_client.post("/api/tenants", json={"name": "unauth", "daily_limit": 5}).status_code == 401
+        assert unauth_client.get("/api/cache").status_code == 401
+        assert unauth_client.delete("/api/cache").status_code == 401
+        assert unauth_client.get("/api/metrics").status_code == 401
+
+        # 2. Wrong header -> 401
+        bad_headers = {"X-Admin-Token": "wrong-token"}
+        assert unauth_client.get("/api/tenants", headers=bad_headers).status_code == 401
+        assert unauth_client.get("/api/metrics", headers=bad_headers).status_code == 401
+
+        # 3. Valid header -> 200
+        good_headers = {"X-Admin-Token": "super-secret-admin-token"}
+        assert unauth_client.get("/api/tenants", headers=good_headers).status_code == 200
+        assert unauth_client.get("/api/cache", headers=good_headers).status_code == 200
+        assert unauth_client.get("/api/metrics", headers=good_headers).status_code == 200
+
+        # 4. /health stays public (no token needed)
+        assert unauth_client.get("/health").status_code == 200
+
+
+def test_admin_routes_fail_closed_when_env_not_set(client, monkeypatch):
+    """If TOKENGATE_ADMIN_TOKEN is missing/blank, admin routes must return 503."""
+    monkeypatch.delenv("TOKENGATE_ADMIN_TOKEN", raising=False)
+    resp = client.get("/api/tenants", headers={"X-Admin-Token": "anything"})
+    assert resp.status_code == 503
+
+
+# ==============================================================================
+# Step 1 TDD: SSRF Protection Tests for /v1/proxy (Expect FAIL before fix)
+# ==============================================================================
+
+def test_proxy_blocks_ssrf_internal_and_metadata_urls(client, monkeypatch):
+    """POST /v1/proxy must block cloud metadata, localhost, private IPs, and non-HTTP schemes."""
+    monkeypatch.setenv("TOKENGATE_ADMIN_TOKEN", "super-secret-admin-token")
+    admin_headers = {"X-Admin-Token": "super-secret-admin-token"}
+
+    t_resp = client.post(
+        "/api/tenants",
+        json={"name": "ssrf-tester", "daily_limit": 20},
+        headers=admin_headers,
+    )
+    assert t_resp.status_code == 201
+    api_key = t_resp.json()["api_key"]
+
+    async def should_not_be_called(*args, **kwargs):
+        raise AssertionError("httpx was called for a blocked SSRF URL!")
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", should_not_be_called)
+
+    blocked_urls = [
+        "http://169.254.169.254/latest/meta-data/",  # Cloud metadata
+        "http://127.0.0.1:8000/health",              # Loopback IPv4
+        "http://localhost:8000/health",              # Localhost
+        "http://172.19.0.2:8000/health",             # Private Docker bridge IP
+        "http://10.0.0.1/admin",                     # Private RFC1918
+        "file:///etc/passwd",                        # Non-HTTP scheme
+    ]
+
+    for bad_url in blocked_urls:
+        resp = client.post(
+            "/v1/proxy",
+            headers={"X-API-Key": api_key},
+            json={"method": "GET", "url": bad_url, "use_cache": False},
+        )
+        assert resp.status_code in (403, 422), f"Expected 403 or 422 for {bad_url}, got {resp.status_code}"
+
+
+def test_proxy_enforces_allowed_hosts_env(client, monkeypatch):
+    """When PROXY_ALLOWED_HOSTS is set, only listed hostnames are allowed."""
+    monkeypatch.setenv("TOKENGATE_ADMIN_TOKEN", "super-secret-admin-token")
+    monkeypatch.setenv("PROXY_ALLOWED_HOSTS", "httpbin.org")
+    admin_headers = {"X-Admin-Token": "super-secret-admin-token"}
+
+    t_resp = client.post(
+        "/api/tenants",
+        json={"name": "allowlist-tester", "daily_limit": 20},
+        headers=admin_headers,
+    )
+    api_key = t_resp.json()["api_key"]
+
+    async def should_not_be_called(*args, **kwargs):
+        raise AssertionError("httpx was called for a blocked SSRF URL!")
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", should_not_be_called)
+
+    resp = client.post(
+        "/v1/proxy",
+        headers={"X-API-Key": api_key},
+        json={"method": "GET", "url": "https://example.com/test", "use_cache": False},
+    )
+    assert resp.status_code == 403
+
+
+def test_proxy_blocks_hostname_resolving_to_private_ip(client, monkeypatch):
+    """A public-looking hostname that resolves via DNS to a private IP must be blocked."""
+    monkeypatch.setenv("TOKENGATE_ADMIN_TOKEN", "super-secret-admin-token")
+    monkeypatch.delenv("PROXY_ALLOWED_HOSTS", raising=False)
+    admin_headers = {"X-Admin-Token": "super-secret-admin-token"}
+
+    t_resp = client.post(
+        "/api/tenants",
+        json={"name": "dns-tester", "daily_limit": 20},
+        headers=admin_headers,
+    )
+    api_key = t_resp.json()["api_key"]
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    async def should_not_be_called(*args, **kwargs):
+        raise AssertionError("httpx was called for a blocked SSRF URL!")
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", should_not_be_called)
+
+    resp = client.post(
+        "/v1/proxy",
+        headers={"X-API-Key": api_key},
+        json={"method": "GET", "url": "http://evil.example.com/secret", "use_cache": False},
+    )
+    assert resp.status_code == 403

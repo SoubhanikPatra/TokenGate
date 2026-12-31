@@ -19,8 +19,12 @@ import json
 import time
 from typing import Optional
 
+import asyncio
+
 from fastapi import APIRouter, Header, HTTPException, Response, status
 from fastapi.responses import JSONResponse
+
+from backend.security import SSRFBlockedError, validate_proxy_url
 
 from backend.gateway import (
     UpstreamError,
@@ -297,7 +301,14 @@ async def proxy_request(
                 "retry_after_seconds": retry_after,
             },
         )
-
+    # --- SSRF Validation (scheme, allowlist, public-IP check) ---
+    try:
+        target = await asyncio.to_thread(validate_proxy_url, payload.url)
+    except SSRFBlockedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        )
     # --- Step 4: Check cache (only when `use_cache=True` and method is GET) ---
     if cacheable_request:
         cached = get_cached_response(proxy_hash)
@@ -329,6 +340,7 @@ async def proxy_request(
         url=payload.url,
         headers=payload.headers,
         body=payload.body,
+        target=target,
     )
 
     # --- Step 6: Cache only HTTP 200 non-empty GET responses, then log outcome ---
